@@ -30,18 +30,17 @@ func NewGatewayReader(db *TradingDB) *GatewayReader {
 // column cast to text keeps its declared scale, so no decimal arithmetic is needed
 // here and no float ever enters the path.
 type TradingAccount struct {
-	AccountID uuid.UUID
-	Balance   string
-	Quota     string
-	Status    string // 'ACTIVE' or 'DELETED', as trading stores it
-	CreatedAt int64  // Unix nanoseconds: trading's timestamps are bigints
+	OpenTotals // from the same SQL statement as balance/quota
+	AccountID  uuid.UUID
+	Balance    string
+	Quota      string
+	Status     string // 'ACTIVE' or 'DELETED', as trading stores it
+	CreatedAt  int64  // Unix nanoseconds: trading's timestamps are bigints
 }
 
-// OpenTotals is what an account currently has locked, summed from gateway_orders.
-// The view publishes orders, not aggregates, so this is the arithmetic the
-// published contract leaves to the reader. UsedMargin is money text at the
-// contract's scale, and an account with nothing open has no entry at all: zero is
-// the service's answer to make, not this one (`docs/adr/fxts_gateway/0017`).
+// OpenTotals is the open-order count and sum from the same snapshot as the
+// account state. Empty UsedMargin denotes no open positions; the service
+// supplies the public API's fixed-scale zero.
 type OpenTotals struct {
 	OpenOrders int64
 	UsedMargin string
@@ -61,9 +60,14 @@ func (g *GatewayReader) AccountStates(ctx context.Context, accountIDs []uuid.UUI
 	ids := pguuid.ToSlice(accountIDs)
 
 	rows, err := g.pool.Query(ctx,
-		`SELECT account_id, balance::text, quota::text, status, created_at
-		 FROM gateway_accounts
-		 WHERE account_id = ANY($1)`,
+		`SELECT a.account_id, a.balance::text, a.quota::text, a.status, a.created_at,
+             coalesce(o.open_orders,0), coalesce(o.used_margin::text,'')
+         FROM gateway_accounts a
+         LEFT JOIN (
+             SELECT account_id,count(*) AS open_orders,sum(margin) AS used_margin
+             FROM gateway_orders WHERE account_id=ANY($1) AND status='OPEN' GROUP BY account_id
+         ) o USING (account_id)
+         WHERE a.account_id = ANY($1)`,
 		ids)
 	if err != nil {
 		return nil, tradingErr(err)
@@ -76,53 +80,11 @@ func (g *GatewayReader) AccountStates(ctx context.Context, accountIDs []uuid.UUI
 			account TradingAccount
 			id      pgtype.UUID
 		)
-		if err := rows.Scan(&id, &account.Balance, &account.Quota, &account.Status, &account.CreatedAt); err != nil {
+		if err := rows.Scan(&id, &account.Balance, &account.Quota, &account.Status, &account.CreatedAt, &account.OpenOrders, &account.UsedMargin); err != nil {
 			return nil, tradingErr(err)
 		}
 		account.AccountID = pguuid.MustFrom(id)
 		out[account.AccountID] = account
-	}
-	if err := rows.Err(); err != nil {
-		return nil, tradingErr(err)
-	}
-	return out, nil
-}
-
-// OpenTotalsByAccount reports how many orders are still open per account, and the
-// margin those orders still hold. An account with nothing open has no row to group,
-// so it is absent here — and the service answers zero for it, never an empty string
-// (`docs/adr/fxts_gateway/0017`).
-func (g *GatewayReader) OpenTotalsByAccount(ctx context.Context, accountIDs []uuid.UUID) (map[uuid.UUID]OpenTotals, error) {
-	if len(accountIDs) == 0 {
-		return map[uuid.UUID]OpenTotals{}, nil
-	}
-	ids := pguuid.ToSlice(accountIDs)
-
-	rows, err := g.pool.Query(ctx,
-		`SELECT account_id, count(*)::bigint, coalesce(sum(margin), 0)::text
-		 FROM gateway_orders
-		 WHERE status = 'OPEN' AND account_id = ANY($1)
-		 GROUP BY account_id`,
-		ids)
-	if err != nil {
-		return nil, tradingErr(err)
-	}
-	defer rows.Close()
-
-	out := map[uuid.UUID]OpenTotals{}
-	for rows.Next() {
-		var (
-			totals OpenTotals
-			id     pgtype.UUID
-			margin string
-		)
-		if err := rows.Scan(&id, &totals.OpenOrders, &margin); err != nil {
-			return nil, tradingErr(err)
-		}
-		// sum() of an empty group is NULL, which coalesce turns into zero with the
-		// same 10-decimal shape as every other money value here.
-		totals.UsedMargin = margin
-		out[pguuid.MustFrom(id)] = totals
 	}
 	if err := rows.Err(); err != nil {
 		return nil, tradingErr(err)

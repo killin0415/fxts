@@ -120,7 +120,7 @@ func run() error {
 	}
 
 	authService := service.NewAuth(users, tokens)
-	userService := service.NewUsers(users, tokens)
+	userService := service.NewUsers(users)
 	accountService := service.NewAccounts(bindings, reader)
 	orderService, err := service.NewOrders(bindings, reader, producer, config.TopicOrders)
 	if err != nil {

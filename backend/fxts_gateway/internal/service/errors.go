@@ -54,6 +54,10 @@ func storeErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, repo.ErrCredentialChanged):
+		return fmt.Errorf("%w: %w", ErrInvalidCredentials, err)
+	case errors.Is(err, repo.ErrUserSuspended):
+		return fmt.Errorf("%w: %w", ErrUserSuspended, err)
 	case errors.Is(err, repo.ErrNoUser):
 		return fmt.Errorf("%w: %w", ErrUserNotFound, err)
 	case errors.Is(err, repo.ErrDuplicateUsername):

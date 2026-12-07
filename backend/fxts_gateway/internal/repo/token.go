@@ -23,15 +23,22 @@ func NewTokens(db *DB) *Tokens {
 
 // Store makes jti the user's only active refresh token, replacing whatever was
 // there before. This is what "a new login evicts the old session" means.
-func (t *Tokens) Store(ctx context.Context, jti string, userID uuid.UUID, expiresAt time.Time) error {
-	_, err := t.pool.Exec(ctx,
+func (t *Tokens) Store(ctx context.Context, jti string, userID uuid.UUID, expiresAt time.Time, verifiedHash string) error {
+	// This lock orders issuance relative to a simultaneous password change. A
+	// previously verified login cannot re-create a session after revocation.
+	tag, err := t.pool.Exec(ctx,
 		`INSERT INTO refresh_tokens (jti, user_id, expires_at)
-		 VALUES ($1, $2, $3)
+		 SELECT $1,id,$3 FROM (
+             SELECT id FROM users WHERE id=$2 AND password_hash=$4 AND status='active' FOR SHARE
+         ) verified
 		 ON CONFLICT (user_id) DO UPDATE
 		     SET jti = EXCLUDED.jti, expires_at = EXCLUDED.expires_at, created_at = now()`,
-		jti, pguuid.To(userID), expiresAt)
+		jti, pguuid.To(userID), expiresAt, verifiedHash)
 	if err != nil {
 		return fmt.Errorf("repo: cannot store refresh token: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrCredentialChanged
 	}
 	return nil
 }
@@ -42,12 +49,9 @@ func (t *Tokens) Store(ctx context.Context, jti string, userID uuid.UUID, expire
 func (t *Tokens) Rotate(ctx context.Context, presentedJTI, nextJTI string, userID uuid.UUID, expiresAt time.Time) (bool, error) {
 	var one int
 	err := t.pool.QueryRow(ctx,
-		`WITH swapped AS (
-			DELETE FROM refresh_tokens WHERE jti = $1 AND user_id = $2 RETURNING user_id
-		 )
-		 INSERT INTO refresh_tokens (jti, user_id, expires_at)
-		 SELECT $3::text, user_id, $4::timestamptz FROM swapped
-		 RETURNING 1`,
+		`UPDATE refresh_tokens SET jti=$3,expires_at=$4,created_at=now()
+          WHERE jti=$1 AND user_id=$2
+          RETURNING 1`,
 		presentedJTI, pguuid.To(userID), nextJTI, expiresAt).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -68,8 +72,8 @@ func (t *Tokens) DeleteByJTI(ctx context.Context, jti string) error {
 	return nil
 }
 
-// DeleteByUser revokes every token the user holds, used when a password
-// changes. Account deletion relies on the ON DELETE CASCADE instead.
+// DeleteByUser drops the user's current session. Password changes perform the
+// same deletion inside their own transaction; deletion of the user cascades.
 func (t *Tokens) DeleteByUser(ctx context.Context, userID uuid.UUID) error {
 	_, err := t.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, pguuid.To(userID))
 	if err != nil {

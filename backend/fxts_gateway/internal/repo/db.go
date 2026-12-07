@@ -176,3 +176,7 @@ var ErrNoBinding = errors.New("repo: account is not bound to this user")
 // ErrUserHasAccounts is the FK guard on account_bindings: deleting a user whose
 // accounts still exist is refused, not cascaded.
 var ErrUserHasAccounts = errors.New("repo: user still has bound accounts")
+
+var ErrUserSuspended = errors.New("repo: user is suspended")
+
+var ErrCredentialChanged = errors.New("repo: verified credentials no longer current")

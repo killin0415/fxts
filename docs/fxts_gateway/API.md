@@ -833,7 +833,17 @@ curl -s -X POST $API/orders -H "Authorization: Bearer $ACC" \
 ```
 
 `cmd/accountctl` takes `-username` or `-user` (an id), `-alias`, and an optional
-`-balance`, and reads the same environment as the server. The close is answered by
+`-balance`, and reads the same environment as the server. Ordinary provisioning
+rejects duplicate aliases. For repeatable bootstrap or recovery, add `-ensure`:
+it reuses the binding for that user and case-insensitive alias, and sends nothing
+if trading already has that account. If publishing failed or trading has not yet
+created the row, it retries `CREATE_ACCOUNT` with the same account ID. Supply the
+**original seed balance** on retries; the gateway does not store that amount.
+An in-flight create may be delivered twice, but trading creates the ID only once.
+This is not a top-up, and it does not reactivate a deleted account. An operator
+who renames the bootstrap alias has changed the identity the next run looks up.
+
+The close is answered by
 `GET /orders`, where that order turns up with a `close` once trading has applied it —
 not by `POST /orders`, which only ever says `pending`.
 

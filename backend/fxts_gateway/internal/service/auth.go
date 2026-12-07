@@ -305,8 +305,8 @@ func (a *Auth) issue(ctx context.Context, user model.User) (model.TokenPair, err
 	if err != nil {
 		return model.TokenPair{}, err
 	}
-	if err := a.tokens.Store(ctx, jti, user.ID, expiresAt); err != nil {
-		return model.TokenPair{}, err
+	if err := a.tokens.Store(ctx, jti, user.ID, expiresAt, user.PasswordHash); err != nil {
+		return model.TokenPair{}, storeErr(err)
 	}
 	return tokenPair(access, refresh), nil
 }

@@ -162,10 +162,14 @@ on `user_id`. Two consequences:
   that user, so the older row is replaced. The old token is not revoked by a
   call; it simply stops being current, and using it answers
   `401 refresh_token_invalid`.
-- **Rotation is a compare-and-delete.** One statement deletes the presented `jti`
-  only if it belongs to that user and inserts the new one. With five concurrent
-  refreshes of the same token, exactly one wins; the rest get
-  `401 refresh_token_invalid`.
+- **Rotation is a conditional update.** The row must still contain the presented
+  token ID for this user. Only one concurrent rotation can replace it; the others
+  get `401 refresh_token_invalid`.
+- **Password changes are atomic.** The gateway locks the user, confirms the hash
+  it verified is still current, updates the password, and removes the refresh row
+  in one transaction. Failure leaves both untouched. Login cannot issue a new
+  refresh token against an obsolete password. Already-issued access tokens still
+  expire on their normal schedule.
 
 A rotated refresh token gets a fresh 7 days, so a client that keeps refreshing
 stays signed in indefinitely, and a client that stops is locked out after a week.
@@ -302,10 +306,9 @@ invalidates every issued token, and the old one must stay available until the
 
 ## Logging
 
-`LOG_LEVEL=debug` dumps request bodies, and `password`, `current_password`,
-`new_password`, `access_token` and `refresh_token` values are replaced with
-`"***"` before anything is written. Tokens are only ever logged as a user id.
-Multipart bodies are skipped entirely.
+Request logs contain the method, path, status and duration. Neither headers nor
+bodies are logged at any level; even malformed or oversized requests remain
+subject to the handler's normal body-reading rules.
 
 A published command logs one `info` line with `topic`, `command_id`, `command_type`,
 `source`, `user_id` and `account_id`, plus `order_id` for the two order commands.

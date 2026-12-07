@@ -495,3 +495,58 @@ func TestAckHappensWhateverTheMessagesDid(t *testing.T) {
 		t.Errorf("acknowledgments = %d, want 1", commits)
 	}
 }
+
+func TestTradeLifecycleTracksConnectionsNotAccounts(t *testing.T) {
+	h := NewHub(testLimits())
+	empty, err := h.OpenTrades(testUser, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	many, err := h.OpenTrades(testUserB, []string{accountA, accountB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, notify := range []func(string){h.Pause, h.Resume} {
+		notify(model.StreamTrades)
+		for _, c := range []*Conn{empty, many} {
+			if got := len(c.Queue()); got != 1 {
+				t.Errorf("status frames = %d, want one", got)
+			}
+			for len(c.Queue()) > 0 {
+				<-c.Queue()
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = h.Shutdown(ctx)
+	for _, c := range []*Conn{empty, many} {
+		select {
+		case <-c.Done():
+		default:
+			t.Error("connection missed shutdown")
+		}
+		h.Close(c)
+	}
+}
+
+func TestNewStreamsKnowIfTheFeedIsPaused(t *testing.T) {
+	h := NewHub(testLimits())
+	h.Pause(model.StreamTrades)
+	h.Pause(model.StreamQuotes)
+	trade, err := h.OpenTrades(testUser, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close(trade)
+	quote, _, err := h.OpenQuoteSnapshot(testUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close(quote)
+	for _, c := range []*Conn{trade, quote} {
+		if got := nextFrame(t, c)["reason"]; got != model.ReasonStreamPaused {
+			t.Errorf("opening status: %v", got)
+		}
+	}
+}

@@ -15,6 +15,7 @@ import (
 // exercise the rules without a database. It reproduces the two uniqueness rules
 // from schema.sql: username unique, lower(email) unique.
 type fakeUsers struct {
+	tokens  *fakeTokens
 	mu      sync.Mutex
 	byID    map[uuid.UUID]*model.User
 	byUser  map[string]uuid.UUID
@@ -22,11 +23,14 @@ type fakeUsers struct {
 }
 
 func newFakeUsers() *fakeUsers {
-	return &fakeUsers{
+	f := &fakeUsers{
+		tokens:  newFakeTokens(),
 		byID:    map[uuid.UUID]*model.User{},
 		byUser:  map[string]uuid.UUID{},
 		byEmail: map[string]uuid.UUID{},
 	}
+	f.tokens.users = f
+	return f
 }
 
 func (f *fakeUsers) Create(_ context.Context, id uuid.UUID, username, email, passwordHash, role string) (model.User, error) {
@@ -71,13 +75,23 @@ func (f *fakeUsers) GetByUsername(_ context.Context, username string) (model.Use
 	return *f.byID[id], nil
 }
 
-func (f *fakeUsers) UpdateProfile(_ context.Context, id uuid.UUID, username, email string) (model.User, error) {
+func (f *fakeUsers) UpdateProfile(_ context.Context, id uuid.UUID, namePatch, emailPatch *string) (model.User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	user, ok := f.byID[id]
 	if !ok {
 		return model.User{}, repo.ErrNoUser
+	}
+	if user.Status != model.StatusActive {
+		return model.User{}, repo.ErrUserSuspended
+	}
+	username, email := user.Username, user.Email
+	if namePatch != nil {
+		username = *namePatch
+	}
+	if emailPatch != nil {
+		email = *emailPatch
 	}
 	if other, taken := f.byUser[username]; taken && other != id {
 		return model.User{}, repo.ErrDuplicateUsername
@@ -95,13 +109,22 @@ func (f *fakeUsers) UpdateProfile(_ context.Context, id uuid.UUID, username, ema
 	return *user, nil
 }
 
-func (f *fakeUsers) UpdatePassword(_ context.Context, id uuid.UUID, passwordHash string) error {
+func (f *fakeUsers) ChangePasswordAndRevoke(ctx context.Context, id uuid.UUID, expectedHash, passwordHash string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	user, ok := f.byID[id]
 	if !ok {
 		return repo.ErrNoUser
+	}
+	if user.PasswordHash != expectedHash {
+		return repo.ErrCredentialChanged
+	}
+	if user.Status != model.StatusActive {
+		return repo.ErrUserSuspended
+	}
+	if err := f.tokens.DeleteByUser(ctx, id); err != nil {
+		return err
 	}
 	user.PasswordHash = passwordHash
 	user.UpdatedAt = time.Now()
@@ -158,12 +181,14 @@ func (f *fakeUsers) put(user *model.User) {
 }
 
 // fakeTokens mirrors the one-row-per-user rule of the refresh_tokens table,
-// including the compare-and-delete that makes rotation atomic.
+// including the conditional swap that makes rotation atomic.
 type fakeTokens struct {
-	mu      sync.Mutex
-	stored  map[string]tokenRow
-	byUser  map[uuid.UUID]string
-	rotates int
+	users     *fakeUsers
+	mu        sync.Mutex
+	stored    map[string]tokenRow
+	byUser    map[uuid.UUID]string
+	rotates   int
+	deleteErr error
 }
 
 type tokenRow struct {
@@ -176,7 +201,15 @@ func newFakeTokens() *fakeTokens {
 	return &fakeTokens{stored: map[string]tokenRow{}, byUser: map[uuid.UUID]string{}}
 }
 
-func (t *fakeTokens) Store(_ context.Context, jti string, userID uuid.UUID, expiresAt time.Time) error {
+func (t *fakeTokens) Store(_ context.Context, jti string, userID uuid.UUID, expiresAt time.Time, verifiedHash string) error {
+	if t.users != nil {
+		t.users.mu.Lock()
+		defer t.users.mu.Unlock()
+		u := t.users.byID[userID]
+		if u == nil || u.PasswordHash != verifiedHash || u.Status != model.StatusActive {
+			return repo.ErrCredentialChanged
+		}
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -218,6 +251,9 @@ func (t *fakeTokens) DeleteByUser(_ context.Context, userID uuid.UUID) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if t.deleteErr != nil {
+		return t.deleteErr
+	}
 	if jti, ok := t.byUser[userID]; ok {
 		delete(t.stored, jti)
 		delete(t.byUser, userID)

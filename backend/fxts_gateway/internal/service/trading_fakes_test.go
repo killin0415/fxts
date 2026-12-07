@@ -51,6 +51,12 @@ func (f *fakeBindings) add(accountID, userID uuid.UUID, alias string, created ti
 }
 
 func (f *fakeBindings) Bind(_ context.Context, accountID, userID uuid.UUID, alias string) (model.AccountBinding, error) {
+	return f.bind(accountID, userID, alias, false)
+}
+func (f *fakeBindings) EnsureBinding(_ context.Context, accountID, userID uuid.UUID, alias string) (model.AccountBinding, error) {
+	return f.bind(accountID, userID, alias, true)
+}
+func (f *fakeBindings) bind(accountID, userID uuid.UUID, alias string, ensure bool) (model.AccountBinding, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.fail != nil {
@@ -63,6 +69,9 @@ func (f *fakeBindings) Bind(_ context.Context, accountID, userID uuid.UUID, alia
 	// the live index is unique on lower(alias).
 	for _, other := range f.rows {
 		if other.UserID == userID && strings.EqualFold(other.Alias, alias) {
+			if ensure {
+				return other, nil
+			}
 			return model.AccountBinding{}, repo.ErrAliasTaken
 		}
 	}
@@ -81,6 +90,9 @@ func (f *fakeBindings) Rename(_ context.Context, accountID, userID uuid.UUID, al
 	row, ok := f.rows[accountID]
 	if !ok || row.UserID != userID {
 		return model.AccountBinding{}, repo.ErrNoBinding
+	}
+	if f.status != model.StatusActive {
+		return model.AccountBinding{}, repo.ErrUserSuspended
 	}
 	for id, other := range f.rows {
 		// The live table's unique index is on lower(alias), so a rename collides
@@ -172,20 +184,7 @@ func (f *fakeTrading) AccountStates(_ context.Context, ids []uuid.UUID) (map[uui
 	out := map[uuid.UUID]repo.TradingAccount{}
 	for _, id := range ids {
 		if row, ok := f.accounts[id]; ok {
-			out[id] = row
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeTrading) OpenTotalsByAccount(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]repo.OpenTotals, error) {
-	f.calls++
-	if f.fail != nil {
-		return nil, f.fail
-	}
-	out := map[uuid.UUID]repo.OpenTotals{}
-	for _, id := range ids {
-		if row, ok := f.totals[id]; ok {
+			row.OpenTotals = f.totals[id]
 			out[id] = row
 		}
 	}

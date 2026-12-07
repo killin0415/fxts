@@ -85,18 +85,13 @@ func (s *Accounts) List(ctx context.Context, userID uuid.UUID, includeDeleted bo
 	if err != nil {
 		return model.AccountList{}, tradingErr(err)
 	}
-	totals, err := s.trading.OpenTotalsByAccount(ctx, ids)
-	if err != nil {
-		return model.AccountList{}, tradingErr(err)
-	}
-
 	items := make([]model.AccountResponse, 0, len(bindings))
 	for _, b := range bindings {
 		state, provisioned := states[b.AccountID]
 		if !includeDeleted && provisioned && state.Status == tradingAccountDeleted {
 			continue
 		}
-		items = append(items, renderAccount(b, state, provisioned, totals[b.AccountID]))
+		items = append(items, renderAccount(b, state, provisioned))
 	}
 	return model.AccountList{Items: items}, nil
 }
@@ -124,12 +119,8 @@ func (s *Accounts) Rename(ctx context.Context, userID uuid.UUID, req model.Renam
 	if err != nil {
 		return model.AccountResponse{}, tradingErr(err)
 	}
-	totals, err := s.trading.OpenTotalsByAccount(ctx, []uuid.UUID{req.AccountID})
-	if err != nil {
-		return model.AccountResponse{}, tradingErr(err)
-	}
 	stateRow, provisioned := state[req.AccountID]
-	return renderAccount(binding, stateRow, provisioned, totals[req.AccountID]), nil
+	return renderAccount(binding, stateRow, provisioned), nil
 }
 
 // renderAccount joins the two halves of an account. Everything the caller owns
@@ -138,7 +129,7 @@ func (s *Accounts) Rename(ctx context.Context, userID uuid.UUID, req model.Renam
 // open-position aggregate is the exception, because it has no row to be absent
 // over: nothing open is a margin of zero, and that is what a caller is told
 // (`docs/adr/fxts_gateway/0017`).
-func renderAccount(binding model.AccountBinding, state repo.TradingAccount, provisioned bool, totals repo.OpenTotals) model.AccountResponse {
+func renderAccount(binding model.AccountBinding, state repo.TradingAccount, provisioned bool) model.AccountResponse {
 	out := model.AccountResponse{
 		AccountID:   binding.AccountID.String(),
 		Alias:       binding.Alias,
@@ -154,12 +145,12 @@ func renderAccount(binding model.AccountBinding, state repo.TradingAccount, prov
 	out.Status = status
 	out.Balance = &state.Balance
 	out.Quota = &state.Quota
-	margin := totals.UsedMargin
+	margin := state.UsedMargin
 	if margin == "" {
 		margin = zeroMargin
 	}
 	out.UsedMargin = &margin
-	out.OpenOrders = &totals.OpenOrders
+	out.OpenOrders = &state.OpenOrders
 	return out
 }
 

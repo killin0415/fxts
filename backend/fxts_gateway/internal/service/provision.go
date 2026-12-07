@@ -9,18 +9,23 @@ import (
 	"github.com/kurotail/fxts/backend/fxts_common/wire"
 )
 
+type provisionBindings interface {
+	Bind(ctx context.Context, accountID, userID uuid.UUID, alias string) (model.AccountBinding, error)
+	EnsureBinding(ctx context.Context, accountID, userID uuid.UUID, alias string) (model.AccountBinding, error)
+}
+
 // Provisioner creates trading accounts. It is not an HTTP endpoint: an account id
 // has to reach fxts_trading on a topic before it means anything there, so the
 // decision of what an account is called and what it starts with belongs to the
 // operator who runs cmd/accountctl, not to a caller with a token. See docs/adr/fxts_gateway/0001.
 type Provisioner struct {
-	bindings bindingStore
+	bindings provisionBindings
 	trading  tradingReader
 	commands *commandPublisher
 	topic    string
 }
 
-func NewProvisioner(bindings bindingStore, trading tradingReader, pub publisher, topic string) (*Provisioner, error) {
+func NewProvisioner(bindings provisionBindings, trading tradingReader, pub publisher, topic string) (*Provisioner, error) {
 	if topic == "" {
 		return nil, fmt.Errorf("service: an account topic is required")
 	}
@@ -58,7 +63,27 @@ func (p *Provisioner) Provision(ctx context.Context, userID uuid.UUID, alias str
 		return model.AccountBinding{}, storeErr(err)
 	}
 
-	err = p.commands.publish(ctx, p.topic, command{
+	return p.publishBinding(ctx, binding, balance)
+}
+
+// Ensure reuses this user's binding for the case-insensitive alias. A command
+// can still be in flight when checked; trading's CREATE_ACCOUNT is idempotent
+// by account ID. A retry must request the original seed.
+func (p *Provisioner) Ensure(ctx context.Context, userID uuid.UUID, alias string, balance wire.Amount) (model.AccountBinding, error) {
+	binding, err := p.bindings.EnsureBinding(ctx, uuid.NewV7(), userID, alias)
+	if err != nil {
+		return model.AccountBinding{}, storeErr(err)
+	}
+	exists, err := p.IsProvisioned(ctx, binding.AccountID)
+	if err != nil || exists {
+		return binding, err
+	}
+	return p.publishBinding(ctx, binding, balance)
+}
+
+func (p *Provisioner) publishBinding(ctx context.Context, binding model.AccountBinding, balance wire.Amount) (model.AccountBinding, error) {
+	accountID, userID := binding.AccountID, binding.UserID
+	err := p.commands.publish(ctx, p.topic, command{
 		Type:      wire.CreateAccount,
 		Source:    wire.SourceAccountCtl,
 		UserID:    userID,

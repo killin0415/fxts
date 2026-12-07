@@ -48,28 +48,55 @@ func (u *Users) GetByUsername(ctx context.Context, username string) (model.User,
 	return u.scan(row)
 }
 
-// UpdateProfile replaces username and email, keeping the immutable id.
-func (u *Users) UpdateProfile(ctx context.Context, id uuid.UUID, username, email string) (model.User, error) {
+// UpdateProfile applies only the supplied fields to the current row.
+func (u *Users) UpdateProfile(ctx context.Context, id uuid.UUID, username, email *string) (model.User, error) {
 	row := u.pool.QueryRow(ctx,
-		`UPDATE users SET username = $2, email = $3, updated_at = now()
-		 WHERE id = $1
+		`UPDATE users SET username = coalesce($2,username), email = coalesce($3,email), updated_at = now()
+		 WHERE id = $1 AND status = 'active'
 		 RETURNING `+userColumns,
 		pguuid.To(id), username, email)
-	return u.scan(row)
+	user, err := u.scan(row)
+	if errors.Is(err, ErrNoUser) {
+		// A concurrent suspension must refuse the write, not masquerade as a
+		// missing account. Only the failed conditional update needs this read.
+		if _, lookupErr := u.GetByID(ctx, id); lookupErr != nil {
+			return model.User{}, lookupErr
+		}
+		return model.User{}, ErrUserSuspended
+	}
+	return user, err
 }
 
-// UpdatePassword stores a new hash and bumps updated_at.
-func (u *Users) UpdatePassword(ctx context.Context, id uuid.UUID, passwordHash string) error {
-	tag, err := u.pool.Exec(ctx,
-		`UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1`,
-		pguuid.To(id), passwordHash)
+// ChangePasswordAndRevoke serializes with login's verified-user lock. The token
+// deletion is a second statement so a login that just committed is visible.
+func (u *Users) ChangePasswordAndRevoke(ctx context.Context, id uuid.UUID, expectedHash, newHash string) error {
+	tx, err := u.pool.Begin(ctx)
 	if err != nil {
-		return duplicateErr(err)
+		return err
 	}
-	if tag.RowsAffected() == 0 {
+	defer tx.Rollback(ctx)
+	var hash, status string
+	key := pguuid.To(id)
+	err = tx.QueryRow(ctx, `SELECT password_hash,status FROM users WHERE id=$1 FOR UPDATE`, key).Scan(&hash, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNoUser
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if status != model.StatusActive {
+		return ErrUserSuspended
+	}
+	if hash != expectedHash {
+		return ErrCredentialChanged
+	}
+	if _, err = tx.Exec(ctx, `UPDATE users SET password_hash=$2,updated_at=now() WHERE id=$1`, key, newHash); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id=$1`, key); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // Delete removes the row; refresh_tokens cascades with it. account_bindings does

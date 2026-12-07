@@ -405,3 +405,32 @@ func derefInt(v *int64) int64 {
 	}
 	return *v
 }
+
+func TestSuspendedOwnerCannotRenameAccount(t *testing.T) {
+	user := uuid.New()
+	b, tr := newFakeBindings(), newFakeTrading()
+	id := accountWith(t, user, b, tr, "initial", time.Now())
+	b.status = model.StatusSuspended
+	_, err := NewAccounts(b, tr).Rename(context.Background(), user, model.RenameAccountRequest{AccountID: id, Alias: "updated"})
+	if !errors.Is(err, ErrUserSuspended) || b.rows[id].Alias != "initial" {
+		t.Error("suspended rename must leave alias unchanged")
+	}
+}
+
+func TestAccountSummaryUsesOneTradingRead(t *testing.T) {
+	user := uuid.New()
+	b, tr := newFakeBindings(), newFakeTrading()
+	id := accountWith(t, user, b, tr, "initial", time.Now())
+	s := NewAccounts(b, tr)
+	_, err := s.List(context.Background(), user, false)
+	mustNotErr(t, err)
+	if tr.calls != 1 {
+		t.Errorf("list split the trading snapshot over %d reads", tr.calls)
+	}
+	tr.calls = 0
+	_, err = s.Rename(context.Background(), user, model.RenameAccountRequest{AccountID: id, Alias: "updated"})
+	mustNotErr(t, err)
+	if tr.calls != 1 {
+		t.Errorf("rename split the trading snapshot over %d reads", tr.calls)
+	}
+}

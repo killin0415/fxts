@@ -72,6 +72,7 @@ type Hub struct {
 	shutting     bool
 	trades       map[string][]*Conn // account id -> the connections that own it
 	quotes       []*Conn
+	tradeConns   map[*Conn]struct{} // all trade sockets, including those with no accounts
 	tradesByUser map[uuid.UUID]int
 	total        int
 	seen         *idRing
@@ -86,6 +87,7 @@ func NewHub(l Limits) *Hub {
 	return &Hub{
 		limits:       l,
 		trades:       map[string][]*Conn{},
+		tradeConns:   map[*Conn]struct{}{},
 		tradesByUser: map[uuid.UUID]int{},
 		seen:         newIDRing(dedupeSlots),
 		snapshot:     quote.NewCache(),
@@ -118,9 +120,11 @@ func (h *Hub) OpenTrades(userID uuid.UUID, accountIDs []string) (*Conn, error) {
 	for _, id := range accountIDs {
 		h.trades[id] = append(h.trades[id], c)
 	}
+	h.tradeConns[c] = struct{}{}
 	h.tradesByUser[userID]++
 	h.total++
 	h.wg.Add(1)
+	h.sendPausedLocked(c)
 	return c, nil
 }
 
@@ -130,7 +134,22 @@ func (h *Hub) OpenTrades(userID uuid.UUID, accountIDs []string) (*Conn, error) {
 func (h *Hub) OpenQuotes(userID uuid.UUID) (*Conn, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.openQuotesLocked(userID)
+}
 
+// OpenQuoteSnapshot captures the opening view while registering for live fan-out.
+// The caller writes it directly, outside the lossy queue.
+func (h *Hub) OpenQuoteSnapshot(userID uuid.UUID) (*Conn, model.SnapshotFrame, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c, err := h.openQuotesLocked(userID)
+	if err != nil {
+		return nil, model.SnapshotFrame{}, err
+	}
+	return c, h.Snapshot(time.Now()), nil
+}
+
+func (h *Hub) openQuotesLocked(userID uuid.UUID) (*Conn, error) {
 	if h.shutting {
 		metrics.StreamReject(metrics.ReasonShuttingDown)
 		return nil, ErrShuttingDown
@@ -144,7 +163,15 @@ func (h *Hub) OpenQuotes(userID uuid.UUID) (*Conn, error) {
 	h.quotes = append(h.quotes, c)
 	h.total++
 	h.wg.Add(1)
+	h.sendPausedLocked(c)
 	return c, nil
+}
+
+// A connection opened during an outage needs the current status too.
+func (h *Hub) sendPausedLocked(c *Conn) {
+	if h.paused[c.stream] {
+		h.send(c, model.StatusFrame{Type: model.FrameStatus, Reason: model.ReasonStreamPaused, Stream: c.stream})
+	}
 }
 
 // Close removes a connection from the fan-out. It is what the connection's own loop
@@ -152,7 +179,12 @@ func (h *Hub) OpenQuotes(userID uuid.UUID) (*Conn, error) {
 // already gone.
 func (h *Hub) Close(c *Conn) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !c.removed.CompareAndSwap(false, true) {
+		return
+	}
 	if c.stream == model.StreamTrades {
+		delete(h.tradeConns, c)
 		for id := range c.accounts {
 			kept := h.trades[id][:0]
 			for _, other := range h.trades[id] {
@@ -178,11 +210,8 @@ func (h *Hub) Close(c *Conn) {
 		}
 		h.quotes = kept
 	}
-	if c.removed.CompareAndSwap(false, true) {
-		h.total--
-		h.wg.Done()
-	}
-	h.mu.Unlock()
+	h.total--
+	h.wg.Done()
 }
 
 // Counts reports how many streams are open on each endpoint, for the log line at a
@@ -224,12 +253,8 @@ func (h *Hub) ObserveMetrics(now time.Time) {
 func (h *Hub) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.shutting = true
-	conns := make([]*Conn, 0, h.total)
-	trades := 0
-	for _, byAccount := range h.trades {
-		conns = append(conns, byAccount...)
-		trades += len(byAccount)
-	}
+	conns := h.streamConnsLocked(model.StreamTrades)
+	trades := len(conns)
 	conns = append(conns, h.quotes...)
 	quotes := len(h.quotes)
 	h.mu.Unlock()
@@ -453,9 +478,9 @@ func (h *Hub) streamConnsLocked(name string) []*Conn {
 	if name == model.StreamQuotes {
 		return append([]*Conn{}, h.quotes...)
 	}
-	var out []*Conn
-	for _, byAccount := range h.trades {
-		out = append(out, byAccount...)
+	out := make([]*Conn, 0, len(h.tradeConns))
+	for c := range h.tradeConns {
+		out = append(out, c)
 	}
 	return out
 }

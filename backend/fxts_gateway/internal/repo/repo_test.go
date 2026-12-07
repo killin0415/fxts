@@ -84,7 +84,8 @@ func TestDatabase(t *testing.T) {
 	}
 
 	renamed := "itest-renamed-" + suffix
-	updated, err := users.UpdateProfile(ctx, id, renamed, "renamed."+username+"@example.com")
+	newEmail := "renamed." + username + "@example.com"
+	updated, err := users.UpdateProfile(ctx, id, &renamed, &newEmail)
 	if err != nil {
 		t.Fatalf("UpdateProfile: %v", err)
 	}
@@ -95,12 +96,62 @@ func TestDatabase(t *testing.T) {
 	if !updated.UpdatedAt.After(created.UpdatedAt) {
 		t.Errorf("updated_at = %v, want later than the original %v", updated.UpdatedAt, created.UpdatedAt)
 	}
+	if _, err := db.Pool.Exec(ctx, "UPDATE users SET status='suspended' WHERE id=$1", pguuid.To(id)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := users.UpdateProfile(ctx, id, &username, nil); err != ErrUserSuspended {
+		t.Fatalf("profile patch after suspension: got %v, want ErrUserSuspended", err)
+	}
+	if _, err := db.Pool.Exec(ctx, "UPDATE users SET status='active' WHERE id=$1", pguuid.To(id)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := users.GetByUsername(ctx, username); err != ErrNoUser {
 		t.Errorf("GetByUsername(old name) = %v, want ErrNoUser", err)
 	}
 
-	if err := users.UpdatePassword(ctx, id, "hash-2"); err != nil {
+	if err := tokens.Store(ctx, "before-"+suffix, id, time.Now().Add(time.Hour), "hash-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Hold the refresh row so the password UPDATE can run but its revocation
+	// cannot. Cancellation must roll back both parts of the operation.
+	lock, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = lock.Exec(ctx, `SELECT jti FROM refresh_tokens WHERE user_id=$1 FOR UPDATE`, pguuid.To(id)); err != nil {
+		t.Fatal(err)
+	}
+	limited, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	changeErr := users.ChangePasswordAndRevoke(limited, id, "hash-1", "hash-2")
+	cancel()
+	if err := lock.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if changeErr == nil {
+		t.Fatal("blocked revocation succeeded")
+	}
+	unchanged, err := users.GetByID(ctx, id)
+	if err != nil || unchanged.PasswordHash != "hash-1" {
+		t.Fatal("password changed after revocation failed")
+	}
+	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id=$1", pguuid.To(id)); n != 1 {
+		t.Fatal("refresh row lost after rollback")
+	}
+
+	if err := users.ChangePasswordAndRevoke(ctx, id, "hash-1", "hash-2"); err != nil {
 		t.Fatalf("UpdatePassword: %v", err)
+	}
+	// An overlapping login can finish its credential comparison before the change.
+	// Its store must not resurrect the session using that stale read.
+	if err := tokens.Store(ctx, "stale-"+suffix, id, time.Now().Add(time.Hour), "hash-1"); err != ErrCredentialChanged {
+		t.Fatalf("stale issuance = %v", err)
+	}
+	if err := users.ChangePasswordAndRevoke(ctx, id, "hash-1", "hash-3"); err != ErrCredentialChanged {
+		t.Fatalf("stale password writer = %v", err)
+	}
+	var remaining int
+	if err := db.Pool.QueryRow(ctx, "SELECT count(*) FROM refresh_tokens WHERE user_id=$1", pguuid.To(id)).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("atomic password change did not revoke refresh row: count=%d err=%v", remaining, err)
 	}
 	after, err := users.GetByID(ctx, id)
 	if err != nil {
@@ -109,16 +160,16 @@ func TestDatabase(t *testing.T) {
 	if after.PasswordHash != "hash-2" {
 		t.Errorf("password_hash = %q, want hash-2", after.PasswordHash)
 	}
-	if err := users.UpdatePassword(ctx, uuid.New(), "hash-3"); err != ErrNoUser {
+	if err := users.ChangePasswordAndRevoke(ctx, uuid.New(), "hash-1", "hash-3"); err != ErrNoUser {
 		t.Errorf("UpdatePassword(unknown) = %v, want ErrNoUser", err)
 	}
 
 	// The refresh token table keeps exactly one row per user.
 	first, second := "jti-"+suffix, "jti-2-"+suffix
-	if err := tokens.Store(ctx, first, id, time.Now().Add(time.Hour)); err != nil {
+	if err := tokens.Store(ctx, first, id, time.Now().Add(time.Hour), "hash-2"); err != nil {
 		t.Fatalf("Store: %v", err)
 	}
-	if err := tokens.Store(ctx, second, id, time.Now().Add(2*time.Hour)); err != nil {
+	if err := tokens.Store(ctx, second, id, time.Now().Add(2*time.Hour), "hash-2"); err != nil {
 		t.Fatalf("Store (replacement): %v", err)
 	}
 	if n := countRows(ctx, t, db, "refresh_tokens WHERE user_id = $1", pguuid.To(id)); n != 1 {
@@ -154,7 +205,7 @@ func TestDatabase(t *testing.T) {
 	}
 
 	// A password-change revoke followed by account deletion must leave nothing.
-	if err := tokens.Store(ctx, "jti-5-"+suffix, id, time.Now().Add(time.Hour)); err != nil {
+	if err := tokens.Store(ctx, "jti-5-"+suffix, id, time.Now().Add(time.Hour), "hash-2"); err != nil {
 		t.Fatalf("Store: %v", err)
 	}
 	if err := users.Delete(ctx, id); err != nil {

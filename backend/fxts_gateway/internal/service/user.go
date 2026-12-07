@@ -13,12 +13,11 @@ import (
 // Users is the account lifecycle: signup, profile reads and updates, password
 // changes, and deletion.
 type Users struct {
-	users  userStore
-	tokens tokenStore
+	users userStore
 }
 
-func NewUsers(users userStore, tokens tokenStore) *Users {
-	return &Users{users: users, tokens: tokens}
+func NewUsers(users userStore) *Users {
+	return &Users{users: users}
 }
 
 // Create signs up a public account. It can only ever produce model.RoleUser;
@@ -56,20 +55,7 @@ func (s *Users) Me(ctx context.Context, id uuid.UUID) (model.UserResponse, error
 // immutable id, so existing tokens stay valid across a rename. Both fields arrive
 // checked and normalized by the edge; a nil one means the caller left it alone.
 func (s *Users) Patch(ctx context.Context, id uuid.UUID, req model.PatchUserRequest) (model.UserResponse, error) {
-	user, err := s.activeUser(ctx, id)
-	if err != nil {
-		return model.UserResponse{}, err
-	}
-
-	username, email := user.Username, user.Email
-	if req.Username != nil {
-		username = *req.Username
-	}
-	if req.Email != nil {
-		email = *req.Email
-	}
-
-	updated, err := s.users.UpdateProfile(ctx, id, username, email)
+	updated, err := s.users.UpdateProfile(ctx, id, req.Username, req.Email)
 	if err != nil {
 		return model.UserResponse{}, storeErr(err)
 	}
@@ -95,10 +81,7 @@ func (s *Users) ChangePassword(ctx context.Context, id uuid.UUID, current, next 
 	if err != nil {
 		return err
 	}
-	if err := s.users.UpdatePassword(ctx, id, string(hash)); err != nil {
-		return storeErr(err)
-	}
-	return s.tokens.DeleteByUser(ctx, id)
+	return storeErr(s.users.ChangePasswordAndRevoke(ctx, id, user.PasswordHash, string(hash)))
 }
 
 // Delete removes the account for good. The refresh token goes with it via

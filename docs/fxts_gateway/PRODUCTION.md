@@ -286,11 +286,9 @@ Two properties worth stating for anyone handling an incident:
   in the last 7 days (`docs/fxts_gateway/TODO.md`, Key rotation). Treat the rotation as an outage window,
   not a config change.
 
-`LOG_LEVEL=debug` dumps request bodies with `password`, `current_password`, `new_password`,
-`access_token` and `refresh_token` redacted, so a debug log does not leak credentials — but
-`info` already logs one line per request, so a busy deployment should expect log volume
-proportional to traffic and run `info` rather than `debug`. No request id reaches the log, so
-a line cannot be quoted back to a client (`docs/fxts_gateway/TODO.md`, HTTP surface).
+HTTP logs contain method, path, status and duration at `info`. No log level
+captures request bodies or authorization headers. No request id reaches the log
+(`docs/fxts_gateway/TODO.md`, HTTP surface).
 
 ## What you can see
 
@@ -305,7 +303,7 @@ so a missing line means "no events of that kind", not "zero of them" — and on 
 this instance never fetched reports no `fxts_gateway_consumer_lag` line at all (`docs/fxts_gateway/DEPLOY.md`).
 
 The log is one line per record, `<ts> <LEVEL> <message> key=value`, from the shared logger with
-this service's own redaction of `password` and token fields (`internal/httplog`):
+request metadata from `internal/httplog`:
 
 ```
 2026-11-28T03:01:06.946+08:00 INFO server: publishing order commands kind=kafka topic=fx.orders

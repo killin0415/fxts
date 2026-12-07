@@ -130,11 +130,12 @@ func TestVerifyAccessTokenIsStateless(t *testing.T) {
 
 func TestLogin(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	auth := NewAuth(users, tokens)
 	ctx := context.Background()
 
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "Alice@Example.com",
 	})
 	if err != nil {
@@ -184,11 +185,12 @@ func TestLogin(t *testing.T) {
 
 func TestLoginSuspended(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	auth := NewAuth(users, tokens)
 	ctx := context.Background()
 
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 	if err != nil {
@@ -203,11 +205,12 @@ func TestLoginSuspended(t *testing.T) {
 
 func TestRefreshRotates(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	auth := NewAuth(users, tokens)
 	ctx := context.Background()
 
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 	if err != nil {
@@ -283,11 +286,12 @@ func TestRefreshExpiredIsDistinct(t *testing.T) {
 
 func TestLogout(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	auth := NewAuth(users, tokens)
 	ctx := context.Background()
 
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 	if err != nil {
@@ -379,12 +383,13 @@ func TestTokenAlgNoneIsRejected(t *testing.T) {
 // what a token promises.
 func TestLoginClaimsCarryScopes(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	auth := NewAuth(users, tokens)
 	ctx := context.Background()
 
 	for _, role := range []string{model.RoleUser, model.RoleAdmin} {
-		created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+		created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 			Username: "alice-" + role, Password: "correct horse battery", Email: "alice-" + role + "@example.com",
 		})
 		if err != nil {
@@ -413,10 +418,11 @@ func TestLoginClaimsCarryScopes(t *testing.T) {
 // inherit access by being spelled newly.
 func TestLoginRefusesUnknownRole(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	ctx := context.Background()
 
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 	if err != nil {
@@ -437,11 +443,12 @@ func TestLoginRefusesUnknownRole(t *testing.T) {
 // scope set, and the new claim has to come from the role as it is now.
 func TestRefreshReDerivesScopesFromTheRow(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	auth := NewAuth(users, tokens)
 	ctx := context.Background()
 
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 	if err != nil {
@@ -482,11 +489,12 @@ func TestRefreshReDerivesScopesFromTheRow(t *testing.T) {
 // refresh token they will need once they are active again.
 func TestRefreshRefusesSuspendedBeforeRotating(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	auth := NewAuth(users, tokens)
 	ctx := context.Background()
 
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 	if err != nil {
@@ -522,11 +530,12 @@ func TestRefreshRefusesSuspendedBeforeRotating(t *testing.T) {
 // it was.
 func TestRefreshForDeletedUserAnswersLikeAStaleToken(t *testing.T) {
 	setKeys(t)
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	auth := NewAuth(users, tokens)
 	ctx := context.Background()
 
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 	if err != nil {
@@ -536,7 +545,7 @@ func TestRefreshForDeletedUserAnswersLikeAStaleToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Login: %v", err)
 	}
-	if err := NewUsers(users, tokens).Delete(ctx, created.ID); err != nil {
+	if err := NewUsers(users).Delete(ctx, created.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 

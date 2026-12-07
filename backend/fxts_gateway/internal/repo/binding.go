@@ -49,12 +49,34 @@ func (b *Bindings) Bind(ctx context.Context, accountID, userID uuid.UUID, alias 
 // which account ids exist. Renaming a deleted account is allowed: the alias is a
 // label in this database and trading's status does not constrain it.
 func (b *Bindings) Rename(ctx context.Context, accountID, userID uuid.UUID, alias string) (model.AccountBinding, error) {
-	row := b.pool.QueryRow(ctx,
+	tx, err := b.pool.Begin(ctx)
+	if err != nil {
+		return model.AccountBinding{}, err
+	}
+	defer tx.Rollback(ctx)
+	// Check ownership and lock the user's current status through the mutation.
+	var status string
+	err = tx.QueryRow(ctx, `SELECT u.status FROM users u JOIN account_bindings b ON b.user_id=u.id
+ WHERE b.account_id=$1 AND u.id=$2 FOR SHARE OF u`, pguuid.To(accountID), pguuid.To(userID)).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.AccountBinding{}, ErrNoBinding
+	}
+	if err != nil {
+		return model.AccountBinding{}, err
+	}
+	if status != model.StatusActive {
+		return model.AccountBinding{}, ErrUserSuspended
+	}
+	row := tx.QueryRow(ctx,
 		`UPDATE account_bindings SET alias = $3, updated_at = now()
 		 WHERE account_id = $1 AND user_id = $2
 		 RETURNING `+accountColumns,
 		pguuid.To(accountID), pguuid.To(userID), alias)
-	return b.scan(row)
+	binding, err := b.scan(row)
+	if err != nil {
+		return model.AccountBinding{}, err
+	}
+	return binding, tx.Commit(ctx)
 }
 
 // Get reports one binding, and whether it belongs to the given user.
@@ -178,4 +200,19 @@ func bindingErr(err error) error {
 		}
 	}
 	return err
+}
+
+// EnsureBinding is the bootstrap-only get-or-create. The expression index decides
+// identity just as it does for ordinary Bind. A conflict must RETURN the winning
+// row even if it only committed while this statement was waiting; a SELECT in
+// the same statement as ON CONFLICT DO NOTHING could miss it at READ COMMITTED.
+// Preserve the existing alias spelling, ID and timestamps.
+func (b *Bindings) EnsureBinding(ctx context.Context, accountID, userID uuid.UUID, alias string) (model.AccountBinding, error) {
+	row := b.pool.QueryRow(ctx,
+		`INSERT INTO account_bindings (account_id, user_id, alias)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id, lower(alias)) DO UPDATE SET alias = account_bindings.alias
+         RETURNING `+accountColumns,
+		pguuid.To(accountID), pguuid.To(userID), alias)
+	return b.scan(row)
 }

@@ -150,24 +150,23 @@ user's whole list, ordered by `created_at`.
 ## Queries
 
 Everything against this service's own database goes through `pgxpool` with
-`DB_MAX_CONNS` (default 10). Reads and writes are single statements; the one
-multi-statement operation is rotation, and it is a single statement on purpose:
+`DB_MAX_CONNS` (default 10). Rotation is an in-place compare-and-update:
 
 ```sql
-WITH swapped AS (
-    DELETE FROM refresh_tokens WHERE jti = $1 AND user_id = $2 RETURNING user_id
-)
-INSERT INTO refresh_tokens (jti, user_id, expires_at)
-SELECT $3::text, user_id, $4::timestamptz FROM swapped
-RETURNING 1
+UPDATE refresh_tokens SET jti=$3, expires_at=$4, created_at=now()
+ WHERE jti=$1 AND user_id=$2
+ RETURNING 1;
 ```
 
-The delete decides whether the presented token is current, and the insert only
-runs if it was. Two concurrent rotations of the same token cannot both win,
-because the second one's delete matches nothing.
+Login stores its one refresh row only while the verified password hash still
+matches an active user, holding a shared row lock through that upsert. Password
+change takes the conflicting row lock, verifies the old hash, updates it and
+deletes the refresh row before committing. A failed revoke rolls back the hash.
+Omitted profile fields are retained by the UPDATE itself, not copied from an
+earlier read. Account rename locks and checks its owner's current status before
+updating the alias.
 
-The rest: an upsert keyed on `user_id` for login; `INSERT ... RETURNING` for
-signup and profile updates; deletes by `jti` and by `user_id`; and the purge,
+Other operations include signup, logout by token ID, and the purge,
 which is bounded per call because Postgres has no `DELETE ... LIMIT`:
 
 ```sql
@@ -231,34 +230,23 @@ backend/fxts_trading/scripts/readonly-role.sql`.
 What a request reads:
 
 ```sql
--- the money state for the caller's own bound accounts
-SELECT account_id, balance::text, quota::text, status, created_at
-  FROM gateway_accounts
- WHERE account_id = ANY($1);
-
--- what those accounts currently have locked
-SELECT account_id, count(*)::bigint, coalesce(sum(margin), 0)::text
-  FROM gateway_orders
- WHERE status = 'OPEN' AND account_id = ANY($1)
- GROUP BY account_id;
+SELECT a.account_id, a.balance::text, a.quota::text, a.status, a.created_at,
+       coalesce(o.open_orders, 0), coalesce(o.used_margin::text, '')
+  FROM gateway_accounts a
+  LEFT JOIN (
+      SELECT account_id, count(*) AS open_orders, sum(margin) AS used_margin
+        FROM gateway_orders WHERE status='OPEN' AND account_id=ANY($1)
+       GROUP BY account_id
+  ) o USING (account_id)
+ WHERE a.account_id=ANY($1);
 ```
 
-`AccountStates` takes the ids of the caller's bindings, so the ownership filter is
-already applied before the query runs: a stranger's account id is not in the set and
-cannot be read. An id the view has no row for is simply absent, which is what the API
-renders as `provisioned: false` with null money — the gateway bound it, trading has
-not created it yet.
-
-The second statement answers a different question, and its absence means something
-else. A `GROUP BY` reports only the accounts that have an open order, so an account
-with nothing open has no row here — and unlike a missing `gateway_accounts` row, that
-is not a gap in trading's state: it is the true answer, stated as an aggregate that has
-nothing to aggregate. The repository returns what the view grouped, with no entry, and
-the service renders the contract's zero (`"0.0000000000"` and `open_orders: 0`) rather
-than the empty string a missing map entry would produce (`docs/adr/fxts_gateway/0017`). Seeding one
-entry per requested id in the query instead would make this reader claim a row the view
-does not publish, and would make an id this service never binds answer as an account
-with nothing open.
+The ids are the caller's bindings. One PostgreSQL statement supplies the balance,
+quota, count and locked margin for both list and rename responses: an order that
+commits during the read cannot affect just half of the answer. A missing account
+stays unprovisioned and returns null money. A provisioned account with no open
+orders returns zero open orders and `"0.0000000000"` used margin
+(`docs/adr/fxts_gateway/0017`).
 
 Order pages join the close in one statement, inside trading:
 

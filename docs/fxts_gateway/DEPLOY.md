@@ -54,9 +54,8 @@ Build from a pinned release and record it in your deployment metadata: `go.mod` 
 `github.com/kurotail/fxts/backend/fxts_common` to a tag, and the command envelope is that module's
 contract (`docs/fxts_common/MESSAGES.md`). A gateway built against a different tag of it
 than the `fxts_trading` it publishes to is a contract question you will answer from log
-lines. The toolchain matters too: `uuid` is a standard-library package in the patched
-Go this family builds with, so a stock `golang:1.27` image cannot compile any of the three
-services (`docs/adr/fxts_common/0001`).
+lines. Build with Go 1.27.3, whose standard library includes `uuid`
+(`docs/adr/fxts_common/0001`, toolchain amendment).
 
 ## Pointing it at an existing PostgreSQL
 
@@ -659,7 +658,7 @@ should not have — `TRADING_DATABASE_URL_ADMIN`, under the read grant.
 | `DEBUG_PORT`                        | `8084`                              | The operational port: `/healthz`, `/readyz`, `/metrics`, `/debug/pprof`. `0` turns it off, which removes readiness and metrics from the deployment (`docs/adr/fxts_gateway/0011`).                                                     |
 | `TOKEN_SWEEP_INTERVAL`              | 5m                                  | How often expired refresh tokens are purged. A Go duration; `0` turns the purge off and logs a warning.                                                                                                                 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | —                                   | Optional seed pair, used only when no admin exists yet. Both must be set; a malformed pair fails the deploy in that case and an existing admin makes the pair a no-op whatever it says (`docs/fxts_gateway/TODO.md`, Configuration). |
-| `LOG_LEVEL`                         | `info`                              | `debug`, `info`, `warn`, `error`, anything else being `info`. `debug` dumps request bodies with credential and token fields redacted.                                                                                   |
+| `LOG_LEVEL`                         | `info`                              | `debug`, `info`, `warn`, `error`, anything else being `info`. HTTP request bodies are never logged.                                                                                   |
 | `TRADING_DATABASE_URL`              | —                                   | `fxts_trading`'s database, as the read-only role. TLS options here too.                                                                                                                                                 |
 | `TRADING_DB_MAX_CONNS`              | 5                                   | Ceiling on that pool, per instance. The role's own limit of 20 bounds it further.                                                                                                                                       |
 | `MQ_KIND`                            | —                                    | `kafka` or `pulsar`. Fatal if unset or misspelled, in both binaries: neither kind is a default, and a gateway with no broker would answer `POST /orders` with `503` forever (`docs/adr/fxts_gateway/0010`).           |

@@ -153,6 +153,20 @@ func TestAccountBindings(t *testing.T) {
 		t.Errorf("binding to a user with no row = %v, want ErrNoUser", err)
 	}
 
+	if _, err := p.db.Pool.Exec(ctx, `UPDATE users SET status='suspended' WHERE id=$1`, pguuid.To(owner.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bindings.Rename(ctx, first.AccountID, owner.ID, "not written"); !errors.Is(err, ErrUserSuspended) {
+		t.Fatalf("suspended alias mutation = %v", err)
+	}
+	unchanged, err := bindings.Get(ctx, first.AccountID, owner.ID)
+	if err != nil || unchanged.Alias != first.Alias {
+		t.Fatal("suspended rename modified the alias")
+	}
+	if _, err := p.db.Pool.Exec(ctx, `UPDATE users SET status='active' WHERE id=$1`, pguuid.To(owner.ID)); err != nil {
+		t.Fatal(err)
+	}
+
 	got, err := bindings.Get(ctx, first.AccountID, owner.ID)
 	if err != nil || got.AccountID != first.AccountID {
 		t.Errorf("Get = %+v %v, want the bound row", got, err)
@@ -304,24 +318,15 @@ func TestGatewayViewReads(t *testing.T) {
 		t.Error("AccountStates invented a row for an id the view has none for")
 	}
 
-	// Accounts with nothing open are absent rather than zero-valued: the service
-	// renders zero, and an aggregate row per account would be a row the view has no.
-	totals, err := reader.OpenTotalsByAccount(ctx, []uuid.UUID{accountID, foreign})
-	if err != nil {
-		t.Fatalf("OpenTotalsByAccount: %v", err)
-	}
-	total, ok := totals[accountID]
-	if !ok {
-		t.Fatalf("no open totals for the account with an open order: %+v", totals)
-	}
+	total := got.OpenTotals
 	if total.OpenOrders != 1 {
 		t.Errorf("open_orders = %d, want 1: a CLOSED order is not still open", total.OpenOrders)
 	}
 	if total.UsedMargin != "500.0000000000" {
 		t.Errorf("used_margin = %q, want only the open order's margin", total.UsedMargin)
 	}
-	if _, ok := totals[foreign]; !ok {
-		t.Errorf("open totals included %v, which this service never binds: %+v", foreign, totals)
+	if other := states[foreign]; other.UsedMargin != "9000.0000000000" {
+		t.Errorf("wrong per-account aggregate: %+v", other)
 	}
 
 	orders, err := reader.Orders(ctx, OrdersQuery{AccountIDs: []uuid.UUID{accountID}, Limit: 10})
@@ -617,4 +622,38 @@ func tie(ctx context.Context, t *testing.T, pool *pgxpool.Pool, accountID, twinO
 
 func firstWord(stmt string) string {
 	return strings.Fields(stmt)[0] + " " + strings.Fields(stmt)[1]
+}
+
+func TestEnsureBindingConvergesOnOneID(t *testing.T) {
+	ctx := context.Background()
+	p := connectPair(ctx, t)
+	user := uuid.New()
+	name := "ensure-" + user.String()
+	if _, err := NewUsers(p.db).Create(ctx, user, name, name+"@example.com", "hash", model.RoleUser); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = p.db.Pool.Exec(ctx, "DELETE FROM account_bindings WHERE user_id=$1", pguuid.To(user))
+		_ = NewUsers(p.db).Delete(ctx, user)
+	})
+	store := NewBindings(p.db)
+	ids := make(chan model.AccountBinding, 2)
+	errs := make(chan error, 2)
+	start := make(chan struct{})
+	for _, alias := range []string{"Main", "MAIN"} {
+		go func() { <-start; b, err := store.EnsureBinding(ctx, uuid.New(), user, alias); ids <- b; errs <- err }()
+	}
+	close(start)
+	a, b := <-ids, <-ids
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.AccountID == uuid.Nil() || a != b {
+		t.Fatalf("concurrent ensure returned different bindings: %+v / %+v", a, b)
+	}
+	if n := countRows(ctx, t, p.db, "account_bindings WHERE user_id=$1", pguuid.To(user)); n != 1 {
+		t.Fatalf("binding count = %d", n)
+	}
 }

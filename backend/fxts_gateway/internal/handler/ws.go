@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/service"
@@ -111,17 +112,24 @@ func (h *WSHandler) Quotes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var snapshot model.SnapshotFrame
 	sc, ws, ok := h.open(w, r, func() (*stream.Conn, error) {
-		return h.hub.OpenQuotes(grant.UserID)
+		c, frame, err := h.hub.OpenQuoteSnapshot(grant.UserID)
+		snapshot = frame
+		return c, err
 	})
 	if !ok {
 		return
 	}
 
-	// Queued after registering on purpose: the other order can miss a batch that
-	// arrives while the snapshot is being built, and a price shown twice is a
-	// smaller problem than a gap.
-	h.hub.Send(sc, h.hub.Snapshot(time.Now()))
+	// A live frame may already be queued by the time the upgrade finishes.
+	// Write the snapshot outside that queue so it cannot be overtaken or evicted.
+	data, err := json.Marshal(snapshot)
+	if err != nil || writeFrame(r.Context(), ws, data) != nil {
+		ws.CloseNow()
+		h.hub.Close(sc)
+		return
+	}
 	logger.L.Info("stream: quote connection opened",
 		"user_id", grant.UserID.String(), "expires", grant.ExpiresAt.UTC().Format(time.RFC3339))
 	h.serve(ws, sc, grant.ExpiresAt)
@@ -211,7 +219,11 @@ func (h *WSHandler) serve(ws *websocket.Conn, sc *stream.Conn, expiresAt time.Ti
 	defer cancel()
 
 	wrote := make(chan streamEnd, 1)
-	go func() { wrote <- h.writeLoop(ctx, ws, sc, expiresAt) }()
+	go func() {
+		end := h.writeLoop(ctx, ws, sc, expiresAt)
+		ws.CloseNow() // also wake the reader if a probe/write failed
+		wrote <- end
+	}()
 
 	read := h.readLoop(ctx, ws)
 	cancel()

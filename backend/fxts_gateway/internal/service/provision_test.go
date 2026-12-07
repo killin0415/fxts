@@ -232,3 +232,37 @@ func TestNewProvisionerRequiresItsSeams(t *testing.T) {
 		t.Error("NewProvisioner with no publisher accepted, want an error")
 	}
 }
+
+func TestEnsureRecoversOriginalBindingAndNeverReseeds(t *testing.T) {
+	ctx := context.Background()
+	p, bindings, trading, pub := newProvisioner()
+	owner := uuid.New()
+	seed := mustSeed(t, "125")
+	pub.fail = errors.New("offline")
+	pending, err := p.Ensure(ctx, owner, "Main", seed)
+	if !errors.Is(err, ErrPublishFailed) || pending.AccountID == uuid.Nil() {
+		t.Fatalf("initial publish failure: %v, %+v", err, pending)
+	}
+	pub.fail = nil
+	recovered, err := p.Ensure(ctx, owner, "MAIN", seed)
+	mustNotErr(t, err)
+	if pending != recovered || len(bindings.rows) != 1 {
+		t.Fatal("recovery replaced the original binding")
+	}
+	var command wire.CreateAccountPayload
+	pub.one(t).payload(t, &command)
+	if command.AccountID != pending.AccountID || command.UserID != owner || wire.Text(command.Balance.Money) != "125.0000000000" {
+		t.Fatalf("unexpected recovery command: %+v", command)
+	}
+	trading.accounts[recovered.AccountID] = repo.TradingAccount{AccountID: recovered.AccountID, Status: "ACTIVE", Balance: "72.0000000000"}
+	again, err := p.Ensure(ctx, owner, "main", mustSeed(t, "250"))
+	mustNotErr(t, err)
+	if again != recovered || len(pub.sent) != 1 {
+		t.Error("funded binding must be returned without publishing")
+	}
+	other, err := p.Ensure(ctx, uuid.New(), "main", seed)
+	mustNotErr(t, err)
+	if other.AccountID == again.AccountID || len(bindings.rows) != 2 || len(pub.sent) != 2 {
+		t.Fatal("another user's alias was reused")
+	}
+}

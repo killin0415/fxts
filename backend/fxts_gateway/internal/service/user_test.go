@@ -12,12 +12,12 @@ import (
 )
 
 func TestCreate(t *testing.T) {
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
 	ctx := context.Background()
 
 	// The endpoint hands this the username it already normalized, so what is stored
 	// is what it was given (internal/handler/validate.go owns the casing rule).
-	created, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	created, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "Alice@Example.com",
 	})
 	mustNotErr(t, err)
@@ -51,7 +51,7 @@ func TestCreate(t *testing.T) {
 	}
 
 	// ids are immutable and unique
-	other, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	other, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "bob", Password: "correct horse battery", Email: "bob@example.com",
 	})
 	mustNotErr(t, err)
@@ -61,18 +61,18 @@ func TestCreate(t *testing.T) {
 }
 
 func TestCreateRejectsDuplicates(t *testing.T) {
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
 	ctx := context.Background()
 	first := model.CreateUserRequest{Username: "alice", Password: "correct horse battery", Email: "alice@example.com"}
 
-	mustCreate(t, users, tokens, first)
+	mustCreate(t, users, first)
 
-	if _, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	if _, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "alice", Password: "another password 1", Email: "other@example.com",
 	}); !is(err, ErrDuplicateUsername) {
 		t.Errorf("duplicate username = %v, want ErrDuplicateUsername", err)
 	}
-	if _, err := NewUsers(users, tokens).Create(ctx, model.CreateUserRequest{
+	if _, err := NewUsers(users).Create(ctx, model.CreateUserRequest{
 		Username: "bob", Password: "another password 1", Email: "ALICE@example.com",
 	}); !is(err, ErrDuplicateEmail) {
 		t.Errorf("duplicate email (other case) = %v, want ErrDuplicateEmail", err)
@@ -80,14 +80,14 @@ func TestCreateRejectsDuplicates(t *testing.T) {
 }
 
 func TestMe(t *testing.T) {
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
 	ctx := context.Background()
 
-	created := mustCreateResponse(t, users, tokens, model.CreateUserRequest{
+	created := mustCreateResponse(t, users, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 
-	me, err := NewUsers(users, tokens).Me(ctx, created.ID)
+	me, err := NewUsers(users).Me(ctx, created.ID)
 	mustNotErr(t, err)
 	if me != created {
 		t.Errorf("Me = %+v, want %+v", me, created)
@@ -96,26 +96,26 @@ func TestMe(t *testing.T) {
 	// A suspended account is still readable: that is how a client finds out why
 	// its writes are failing.
 	users.setStatus(created.ID, model.StatusSuspended)
-	me, err = NewUsers(users, tokens).Me(ctx, created.ID)
+	me, err = NewUsers(users).Me(ctx, created.ID)
 	mustNotErr(t, err)
 	if me.Status != model.StatusSuspended {
 		t.Errorf("status = %q, want %q", me.Status, model.StatusSuspended)
 	}
 
-	if _, err := NewUsers(users, tokens).Me(ctx, uuid.New()); !is(err, ErrUserNotFound) {
+	if _, err := NewUsers(users).Me(ctx, uuid.New()); !is(err, ErrUserNotFound) {
 		t.Errorf("Me(unknown id) = %v, want ErrUserNotFound", err)
 	}
 }
 
 func TestPatch(t *testing.T) {
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
 	ctx := context.Background()
-	accounts := NewUsers(users, tokens)
+	accounts := NewUsers(users)
 
-	created := mustCreateResponse(t, users, tokens, model.CreateUserRequest{
+	created := mustCreateResponse(t, users, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
-	mustCreate(t, users, tokens, model.CreateUserRequest{Username: "taken", Password: "correct horse battery", Email: "taken@example.com"})
+	mustCreate(t, users, model.CreateUserRequest{Username: "taken", Password: "correct horse battery", Email: "taken@example.com"})
 
 	renamed, err := accounts.Patch(ctx, created.ID, model.PatchUserRequest{Username: ptr("bob")})
 	mustNotErr(t, err)
@@ -159,11 +159,12 @@ func TestPatch(t *testing.T) {
 }
 
 func TestChangePassword(t *testing.T) {
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
+	tokens := users.tokens
 	ctx := context.Background()
-	accounts := NewUsers(users, tokens)
+	accounts := NewUsers(users)
 
-	created := mustCreateResponse(t, users, tokens, model.CreateUserRequest{
+	created := mustCreateResponse(t, users, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 	auth := NewAuth(users, tokens)
@@ -208,11 +209,11 @@ func TestChangePassword(t *testing.T) {
 }
 
 func TestDelete(t *testing.T) {
-	users, tokens := newFakeUsers(), newFakeTokens()
+	users := newFakeUsers()
 	ctx := context.Background()
-	accounts := NewUsers(users, tokens)
+	accounts := NewUsers(users)
 
-	created := mustCreateResponse(t, users, tokens, model.CreateUserRequest{
+	created := mustCreateResponse(t, users, model.CreateUserRequest{
 		Username: "alice", Password: "correct horse battery", Email: "alice@example.com",
 	})
 
@@ -225,7 +226,7 @@ func TestDelete(t *testing.T) {
 	}
 
 	// Deletion is the way out of a suspended account, so suspension must not block it.
-	suspended := mustCreateResponse(t, users, tokens, model.CreateUserRequest{
+	suspended := mustCreateResponse(t, users, model.CreateUserRequest{
 		Username: "bob", Password: "correct horse battery", Email: "bob@example.com",
 	})
 	users.setStatus(suspended.ID, model.StatusSuspended)
@@ -273,15 +274,57 @@ func TestSeedAdminWithoutCredentials(t *testing.T) {
 
 func ptr[T any](v T) *T { return &v }
 
-func mustCreate(t *testing.T, users *fakeUsers, tokens *fakeTokens, req model.CreateUserRequest) {
+func mustCreate(t *testing.T, users *fakeUsers, req model.CreateUserRequest) {
 	t.Helper()
-	_, err := NewUsers(users, tokens).Create(context.Background(), req)
+	_, err := NewUsers(users).Create(context.Background(), req)
 	mustNotErr(t, err)
 }
 
-func mustCreateResponse(t *testing.T, users *fakeUsers, tokens *fakeTokens, req model.CreateUserRequest) model.UserResponse {
+func mustCreateResponse(t *testing.T, users *fakeUsers, req model.CreateUserRequest) model.UserResponse {
 	t.Helper()
-	created, err := NewUsers(users, tokens).Create(context.Background(), req)
+	created, err := NewUsers(users).Create(context.Background(), req)
 	mustNotErr(t, err)
 	return created
+}
+
+type editedBeforePatch struct{ *fakeUsers }
+
+func (s editedBeforePatch) UpdateProfile(ctx context.Context, id uuid.UUID, username, email *string) (model.User, error) {
+	if _, err := s.fakeUsers.UpdateProfile(ctx, id, nil, ptr("independent@example.com")); err != nil {
+		return model.User{}, err
+	}
+	return s.fakeUsers.UpdateProfile(ctx, id, username, email)
+}
+
+func TestPatchPreservesDisjointEdit(t *testing.T) {
+	f := newFakeUsers()
+	ctx := context.Background()
+	row, err := f.Create(ctx, uuid.New(), "old", "initial@example.com", "hash", model.RoleUser)
+	mustNotErr(t, err)
+	out, err := NewUsers(editedBeforePatch{f}).Patch(ctx, row.ID, model.PatchUserRequest{Username: ptr("new")})
+	mustNotErr(t, err)
+	if out.Email != "independent@example.com" {
+		t.Errorf("independent email edit was overwritten")
+	}
+}
+
+func TestPasswordChangeRollsBackIfRevocationFails(t *testing.T) {
+	ctx := context.Background()
+	u := newFakeUsers()
+	tokens := u.tokens
+	s := NewUsers(u)
+	row, err := s.Create(ctx, model.CreateUserRequest{Username: "alice", Email: "alice@example.com", Password: "original value"})
+	mustNotErr(t, err)
+	before, err := u.GetByID(ctx, row.ID)
+	mustNotErr(t, err)
+	tokens.deleteErr = context.Canceled
+	err = s.ChangePassword(ctx, row.ID, "original value", "another value")
+	if err == nil {
+		t.Fatal("failed revocation reported success")
+	}
+	after, err := u.GetByID(ctx, row.ID)
+	mustNotErr(t, err)
+	if before.PasswordHash != after.PasswordHash {
+		t.Error("password changed on failed revocation")
+	}
 }

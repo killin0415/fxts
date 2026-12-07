@@ -57,6 +57,7 @@ func run() error {
 		userIDText = flag.String("user", "", "user id (uuid) to attach the account to")
 		username   = flag.String("username", "", "username to attach the account to, instead of -user")
 		alias      = flag.String("alias", "", "the label the user sees in GET /accounts; required")
+		ensure     = flag.Bool("ensure", false, "reuse this user\x27s binding for the alias; if still unprovisioned, retry with the original seed")
 		balance    = flag.String("balance", defaultBalance, "balance the account starts with, as a decimal")
 	)
 	flag.Parse()
@@ -131,15 +132,23 @@ func run() error {
 		return err
 	}
 
-	binding, err := provisioner.Provision(ctx, userID, label, seed)
+	provision := provisioner.Provision
+	if *ensure {
+		provision = provisioner.Ensure
+	}
+	binding, err := provision(ctx, userID, label, seed)
 	if err != nil {
 		return err
 	}
-	logger.L.Info("accountctl: account bound and published",
+	message, seedField := "accountctl: account bound and published", "balance"
+	if *ensure {
+		message, seedField = "accountctl: account binding ready", "requested_seed"
+	}
+	logger.L.Info(message,
 		"account_id", binding.AccountID.String(),
 		"user_id", binding.UserID.String(),
 		"alias", binding.Alias,
-		"balance", wire.Text(seed.Money),
+		seedField, wire.Text(seed.Money),
 		"topic", config.TopicAccounts,
 	)
 
@@ -173,19 +182,34 @@ func resolveUser(ctx context.Context, db *repo.DB, idText, username string) (uui
 	return user.ID, nil
 }
 
+type provisionObserver interface {
+	IsProvisioned(context.Context, uuid.UUID) (bool, error)
+}
+
 // reportProvisioned waits for the account to appear in fxts_trading's view and
 // says so either way. A timeout is not a failure of the command: it means the
 // consumer has not reached it yet, and the account is bound either way.
-func reportProvisioned(ctx context.Context, provisioner *service.Provisioner, accountID uuid.UUID) error {
-	deadline := time.NewTimer(provisionWait)
-	defer deadline.Stop()
+func reportProvisioned(ctx context.Context, provisioner provisionObserver, accountID uuid.UUID) error {
+	watch, cancel := context.WithTimeout(ctx, provisionWait)
+	defer cancel()
+	reportEnd := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		logger.L.Warn("accountctl: not provisioned yet; the command is published and the account is bound",
+			"account_id", accountID.String(), "waited", provisionWait)
+		return nil
+	}
 
 	ticker := time.NewTicker(provisionPoll)
 	defer ticker.Stop()
 
 	for {
-		provisioned, err := provisioner.IsProvisioned(ctx, accountID)
+		provisioned, err := provisioner.IsProvisioned(watch, accountID)
 		if err != nil {
+			if watch.Err() != nil {
+				return reportEnd()
+			}
 			return err
 		}
 		if provisioned {
@@ -194,12 +218,8 @@ func reportProvisioned(ctx context.Context, provisioner *service.Provisioner, ac
 		}
 
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-deadline.C:
-			logger.L.Warn("accountctl: not provisioned yet; the command is published and the account is bound",
-				"account_id", accountID.String(), "waited", provisionWait)
-			return nil
+		case <-watch.Done():
+			return reportEnd()
 		case <-ticker.C:
 		}
 	}

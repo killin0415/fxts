@@ -21,17 +21,16 @@ type userStore interface {
 	Create(ctx context.Context, id uuid.UUID, username, email, passwordHash, role string) (model.User, error)
 	GetByID(ctx context.Context, id uuid.UUID) (model.User, error)
 	GetByUsername(ctx context.Context, username string) (model.User, error)
-	UpdateProfile(ctx context.Context, id uuid.UUID, username, email string) (model.User, error)
-	UpdatePassword(ctx context.Context, id uuid.UUID, passwordHash string) error
+	UpdateProfile(ctx context.Context, id uuid.UUID, username, email *string) (model.User, error)
+	ChangePasswordAndRevoke(ctx context.Context, id uuid.UUID, expectedHash, newHash string) error
 	Delete(ctx context.Context, id uuid.UUID) error
 	CountAdmins(ctx context.Context) (int, error)
 }
 
 type tokenStore interface {
-	Store(ctx context.Context, jti string, userID uuid.UUID, expiresAt time.Time) error
+	Store(ctx context.Context, jti string, userID uuid.UUID, expiresAt time.Time, verifiedHash string) error
 	Rotate(ctx context.Context, presentedJTI, nextJTI string, userID uuid.UUID, expiresAt time.Time) (bool, error)
 	DeleteByJTI(ctx context.Context, jti string) error
-	DeleteByUser(ctx context.Context, userID uuid.UUID) error
 }
 
 // bindingStore is the user↔account binding table. *repo.Bindings implements it.
@@ -47,7 +46,6 @@ type bindingStore interface {
 // published views and nothing else. *repo.GatewayReader implements it.
 type tradingReader interface {
 	AccountStates(ctx context.Context, accountIDs []uuid.UUID) (map[uuid.UUID]repo.TradingAccount, error)
-	OpenTotalsByAccount(ctx context.Context, accountIDs []uuid.UUID) (map[uuid.UUID]repo.OpenTotals, error)
 	Orders(ctx context.Context, q repo.OrdersQuery) ([]repo.TradingOrder, error)
 	OrderAccount(ctx context.Context, orderID uuid.UUID) (uuid.UUID, error)
 }

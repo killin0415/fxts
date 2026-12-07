@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fxts_gateway/internal/model"
 	"fxts_gateway/internal/service"
 	"fxts_gateway/internal/stream"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -601,5 +603,30 @@ func TestStreamSlotIsGivenBack(t *testing.T) {
 
 	if _, resp := dial(t, srv, "/ws/trades", "whatever"); resp != nil {
 		t.Errorf("the slot was not given back: %d", resp.StatusCode)
+	}
+}
+
+type onUpgrade struct {
+	http.ResponseWriter
+	before func()
+}
+
+func (w onUpgrade) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.before()
+	return w.ResponseWriter.(http.Hijacker).Hijack()
+}
+func TestQuoteOpeningSnapshotPrecedesAQueuedFrame(t *testing.T) {
+	a := streamAPI(t, streamLimits(), nil)
+	router := a.router()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		router.ServeHTTP(onUpgrade{w, func() { a.hub.Pause(model.StreamQuotes) }}, r)
+	}))
+	t.Cleanup(srv.Close)
+	c := mustDial(t, srv, "/ws/quotes", "valid")
+	if got := readFrame(t, c)["type"]; got != model.FrameQuoteSnapshot {
+		t.Fatalf("first frame = %v", got)
+	}
+	if got := readFrame(t, c)["reason"]; got != model.ReasonStreamPaused {
+		t.Fatalf("second frame = %v", got)
 	}
 }

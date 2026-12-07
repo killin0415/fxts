@@ -1,46 +1,35 @@
 package httplog
 
 import (
+	"bytes"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/kurotail/fxts/backend/fxts_common/logger"
 )
 
-func TestRedactBodyHidesSecrets(t *testing.T) {
-	for _, body := range []string{
-		`{"username":"alice","password":"correct horse battery"}`,
-		`{"current_password":"old password 1","new_password":"new password 2"}`,
-		`{"refresh_token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.xyz"}`,
-		`{"access_token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.xyz"}`,
-	} {
-		got := string(redactBody([]byte(body)))
-		if strings.Contains(got, "correct horse battery") || strings.Contains(got, "old password") ||
-			strings.Contains(got, "new password") || strings.Contains(got, "eyJ") {
-			t.Errorf("redactBody(%s) = %s, want the secret replaced", body, got)
+func TestDebugLogsMetadataWithoutReadingTheBody(t *testing.T) {
+	var logs bytes.Buffer
+	old := logger.L
+	logger.L = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	defer func() { logger.L = old }()
+	const marker = "opaque-test-marker"
+	src := strings.NewReader(marker)
+	r := httptest.NewRequest(http.MethodPost, "/orders", src)
+	Wrap(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if src.Len() != len(marker) {
+			t.Error("logging consumed input before the handler")
 		}
-		if !strings.Contains(got, `"***"`) {
-			t.Errorf("redactBody(%s) = %s, want a *** placeholder", body, got)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != marker {
+			t.Error("body changed")
 		}
-	}
-}
-
-func TestRedactBodyKeepsOtherFields(t *testing.T) {
-	got := string(redactBody([]byte(`{"username":"alice","email":"a@b.com","password":"secret secret"}`)))
-	if !strings.Contains(got, `"username":"alice"`) || !strings.Contains(got, `"email":"a@b.com"`) {
-		t.Errorf("redactBody = %s, want username and email kept", got)
-	}
-}
-
-func TestRedactBodyLeavesNonJSONObjectsAlone(t *testing.T) {
-	for _, body := range []string{`username=alice`, `["a","b"]`, `not json at all`} {
-		if got := string(redactBody([]byte(body))); got != body {
-			t.Errorf("redactBody(%q) = %q, want unchanged", body, got)
-		}
-	}
-}
-
-func TestRedactBodyLeavesBodiesWithoutSecrets(t *testing.T) {
-	body := `{"username":"alice","email":"a@b.com"}`
-	if got := string(redactBody([]byte(body))); got != body {
-		t.Errorf("redactBody(%q) = %q, want unchanged", body, got)
+	})).ServeHTTP(httptest.NewRecorder(), r)
+	if strings.Contains(logs.String(), marker) || !strings.Contains(logs.String(), "/orders") {
+		t.Error("expected metadata only")
 	}
 }
