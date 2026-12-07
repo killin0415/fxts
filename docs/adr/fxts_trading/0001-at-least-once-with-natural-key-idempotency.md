@@ -1,6 +1,6 @@
 # 1. At-least-once delivery, with natural keys as the idempotency keys
 
-Status: accepted.
+Status: accepted, amended for balance movements (see below).
 
 ## Context
 
@@ -48,3 +48,13 @@ key the idempotency key.
   `docs/fxts_common/MESSAGES.md` documents this as part of the contract.
 - There is no DLQ for failures and no produce retry: see ADR-0008 for why a lost
   event is recoverable from Postgres.
+
+## Amendment: balance movements
+
+An account ID identifies a balance, not an individual deposit or withdrawal.
+Unlike a place or close, two distinct commands on that same row may legitimately
+carry the same amount. Trading therefore keeps a private `balance_movements`
+receipt keyed by `command_id` specifically for `UPDATE_BALANCE`. Matching replays
+report the absolute post-state from the original transaction. The account change
+and receipt are atomic; no other command adds a receipt. See
+`docs/fxts_trading/DATABASE.md` for retention and the pre-upgrade offset boundary.

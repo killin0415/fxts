@@ -18,9 +18,10 @@ packages under `internal/` are the service.
 | `fx.trades`    | produces  | one status event per command, OK or refused  |
 | `<topic>.dlq`  | produces  | messages we cannot parse or do not recognize |
 
-Every command carries a caller-supplied UUIDv7 id and those ids are the primary keys.
-That is the whole idempotency mechanism: a redelivered command re-runs, the database
-says "already done", and the answer is the numbers already stored. Money is a decimal
+Order, close and account creation use caller-supplied row IDs for idempotency.
+A balance delta has no natural row of its own: its `command_id` keys a private
+`balance_movements` receipt, committed alongside the account update. A duplicate
+returns the original post-state instead of moving money twice. Money is a decimal
 string with exactly 10 decimals on the wire and `numeric(38,10)` in Postgres, never a
 float.
 

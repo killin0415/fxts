@@ -207,7 +207,7 @@ func envelope(t *testing.T, ct wire.CommandType, source string, payload any, acc
 		"command_id":   uuid.NewV7().String(),
 		"command_type": string(ct),
 		"source":       source,
-		"timestamp":    time.Now().UnixNano(),
+		"timestamp":    time.Now().Add(-time.Millisecond).UnixNano(), // producer clock precedes hand-off
 		"payload":      json.RawMessage(body),
 	})
 	require.NoError(t, err)

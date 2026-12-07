@@ -3,6 +3,8 @@ package repo
 import (
 	"math/big"
 
+	"fxts_trading/internal/model"
+
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/shopspring/decimal"
 
@@ -38,4 +40,14 @@ func fromNumeric(n pgtype.Numeric) (wire.Money, error) {
 		return wire.Zero, wire.ErrInvalid
 	}
 	return decimal.NewFromBigInt(n.Int, n.Exp), nil
+}
+
+// Round each reservation before summing or subtracting it: subtracting an
+// unrounded margin and later releasing a rounded row can create or destroy money.
+func normalizeReservation(it *model.Item) {
+	it.Margin = wire.Scale10(it.Margin)
+	if it.PriceReject == nil && !it.Margin.IsPositive() {
+		r := wire.Rejectf(wire.CodeValidation, "margin rounds to %s", it.Margin)
+		it.PriceReject = &r
+	}
 }

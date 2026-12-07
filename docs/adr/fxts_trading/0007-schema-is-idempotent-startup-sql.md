@@ -1,6 +1,7 @@
 # 7. The schema is idempotent startup SQL
 
-Status: accepted.
+Status: accepted. The later balance movement receipt is an additive fourth table,
+created by the same startup SQL (see the amendment to ADR-0001).
 
 ## Context
 

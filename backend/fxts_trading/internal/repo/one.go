@@ -61,11 +61,21 @@ func (d *DB) placeOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outc
 	err := tx.QueryRow(ctx, `
 		SELECT status, balance, quota FROM accounts WHERE account_id = $1 FOR UPDATE`,
 		pguuid.To(it.Account)).Scan(&status, &balance, &quota)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), noStamp, nil
-	}
-	if err != nil {
+	missing := errors.Is(err, pgx.ErrNoRows)
+	if err != nil && !missing {
 		return model.Outcome{}, noStamp, err
+	}
+	// Read the natural key before today's quote, quota or status. A stored
+	// success is still the answer even when another order would be refused.
+	if o, e := echoOrder(ctx, tx, it); !errors.Is(e, pgx.ErrNoRows) {
+		return o, noStamp, e
+	}
+	normalizeReservation(&it)
+	if it.PriceReject != nil {
+		return rejected(it, *it.PriceReject), noStamp, nil
+	}
+	if missing {
+		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), noStamp, nil
 	}
 	if status != "ACTIVE" {
 		return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is deleted", it.Account)), noStamp, nil
@@ -208,7 +218,11 @@ func (d *DB) closeOne(ctx context.Context, tx pgx.Tx, it model.Item, at model.Qu
 	if err != nil {
 		return rejected(it, rejectFromErr(err)), noStamp, nil
 	}
-	it.CloseQuote = closePrice(side, quote)
+	price, refusal := closePrice(side, quote)
+	if refusal != nil {
+		return rejected(it, *refusal), noStamp, nil
+	}
+	it.CloseQuote = price
 	it.BalanceChange = realizedPnl(r, it.CloseQuote)
 
 	tag, err := tx.Exec(ctx, `
@@ -299,9 +313,8 @@ func echoClose(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, er
 	return model.OK(it, closeData(closeID, it.OrderID, symbol, q, c, it.Margin, nil)), nil
 }
 
-// accountOne runs CREATE_ACCOUNT, UPDATE_BALANCE or DELETE_ACCOUNT as a single
-// conditional statement, each with its guard inside it so PostgreSQL re-checks the
-// guard after it takes the row lock.
+// accountOne applies an account command with the same guards and receipt
+// semantics in both a full batch and its single-item drain.
 //
 // It earns no stamp: an account row is state that several commands move, not a row
 // one command created, so there is nothing here that a commit_at could describe.
@@ -312,46 +325,52 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 
 	switch it.Kind {
 	case model.KindCreate:
-		// ON CONFLICT DO UPDATE with a no-op assignment still returns the existing
-		// row, so created_at tells us whether we wrote it — that is a replay
-		// recognized without a second round trip.
 		var rawUser pgtype.UUID
-		var createdAt int64
 		err := tx.QueryRow(ctx, `
-			INSERT INTO accounts (account_id, user_id, balance, quota, status, created_at, updated_at)
-			VALUES ($1, $2, $3, $3, 'ACTIVE', $4, $4)
-			ON CONFLICT (account_id) DO UPDATE SET user_id = accounts.user_id
-			RETURNING user_id, balance, quota, created_at`,
-			pguuid.To(it.Account), pguuid.To(it.UserID),
-			toNumeric(it.Balance), int64(it.Command.Timestamp)).
-			Scan(&rawUser, &balance, &quota, &createdAt)
+            INSERT INTO accounts (account_id, user_id, balance, quota, status, created_at, updated_at)
+            VALUES ($1, $2, $3, $3, 'ACTIVE', $4, $4)
+            ON CONFLICT (account_id) DO NOTHING
+            RETURNING user_id, balance, quota`,
+			pguuid.To(it.Account), pguuid.To(it.UserID), toNumeric(it.Balance), int64(it.Command.Timestamp)).
+			Scan(&rawUser, &balance, &quota)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// A fresh READ COMMITTED statement sees the winner even when
+			// the insert waited for a concurrently created row.
+			duplicate = true
+			err = tx.QueryRow(ctx, `SELECT user_id, balance, quota FROM accounts WHERE account_id=$1`, pguuid.To(it.Account)).
+				Scan(&rawUser, &balance, &quota)
+		}
 		if err != nil {
 			return model.Outcome{}, noStamp, err
 		}
-		userID := pguuid.MustFrom(rawUser)
-		if userID != it.UserID {
+		if userID := pguuid.MustFrom(rawUser); userID != it.UserID {
 			return rejected(it, wire.Rejectf(wire.CodeValidation,
 				"account %s already belongs to user %s", it.Account, userID)), noStamp, nil
 		}
-		duplicate = createdAt != int64(it.Command.Timestamp)
 
 	case model.KindUpdate:
-		err := tx.QueryRow(ctx, `
-			UPDATE accounts SET balance = balance + $1, quota = quota + $1, updated_at = $2
-			 WHERE account_id = $3 AND status = 'ACTIVE' RETURNING balance, quota`,
-			toNumeric(it.Delta), now, pguuid.To(it.Account)).Scan(&balance, &quota)
-		if errors.Is(err, pgx.ErrNoRows) {
-			o, err := d.diagnoseMissing(ctx, tx, it)
-			return o, noStamp, err
-		}
-		if err != nil {
-			return model.Outcome{}, noStamp, err
-		}
+		o, err := d.applyMovement(ctx, tx, it, now)
+		return o, noStamp, err
 
 	case model.KindDelete:
 		// Only open orders block a deletion. Closes are history, and refusing them
 		// would mean an account that ever traded could never be removed.
-		err := tx.QueryRow(ctx, `
+		// At READ COMMITTED a subquery in an UPDATE uses that statement's
+		// snapshot, even if the UPDATE waits for a concurrent placement.
+		// Take the account lock separately; the next statement then sees
+		// any OPEN row the placement committed before releasing that lock.
+		var status string
+		err := tx.QueryRow(ctx, `SELECT status FROM accounts WHERE account_id = $1 FOR UPDATE`, pguuid.To(it.Account)).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), noStamp, nil
+		}
+		if err != nil {
+			return model.Outcome{}, noStamp, err
+		}
+		if status != "ACTIVE" {
+			return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is already deleted", it.Account)), noStamp, nil
+		}
+		err = tx.QueryRow(ctx, `
 			UPDATE accounts SET status = 'DELETED', updated_at = $2
 			 WHERE account_id = $1 AND status = 'ACTIVE'
 			   AND NOT EXISTS (
@@ -361,8 +380,7 @@ func (d *DB) accountOne(ctx context.Context, tx pgx.Tx, it model.Item) (model.Ou
 			 RETURNING balance, quota`,
 			pguuid.To(it.Account), now).Scan(&balance, &quota)
 		if errors.Is(err, pgx.ErrNoRows) {
-			o, err := d.diagnoseDelete(ctx, tx, it)
-			return o, noStamp, err
+			return rejected(it, wire.Rejectf(wire.CodeAccountHasOrders, "account %s has open orders", it.Account)), noStamp, nil
 		}
 		if err != nil {
 			return model.Outcome{}, noStamp, err
@@ -390,31 +408,6 @@ func (d *DB) diagnoseMissing(ctx context.Context, tx pgx.Tx, it model.Item) (mod
 		return model.Outcome{}, err
 	}
 	return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is deleted", it.Account)), nil
-}
-
-// diagnoseDelete adds the third possibility a delete can have: the account is fine,
-// but it still holds positions.
-func (d *DB) diagnoseDelete(ctx context.Context, tx pgx.Tx, it model.Item) (model.Outcome, error) {
-	var status string
-	err := tx.QueryRow(ctx, `SELECT status FROM accounts WHERE account_id = $1`,
-		pguuid.To(it.Account)).Scan(&status)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return rejected(it, wire.Rejectf(wire.CodeAccountNotFound, "account %s does not exist", it.Account)), nil
-	}
-	if err != nil {
-		return model.Outcome{}, err
-	}
-	if status != "ACTIVE" {
-		return rejected(it, wire.Rejectf(wire.CodeAccountDeleted, "account %s is already deleted", it.Account)), nil
-	}
-	var open int64
-	if err := tx.QueryRow(ctx, `
-		SELECT count(*) FROM orders WHERE account_id = $1 AND status = 'OPEN'`,
-		pguuid.To(it.Account)).Scan(&open); err != nil {
-		return model.Outcome{}, err
-	}
-	return rejected(it, wire.Rejectf(wire.CodeAccountHasOrders,
-		"account %s has %d open order(s)", it.Account, open)), nil
 }
 
 func rejected(it model.Item, r wire.Reject) model.Outcome {

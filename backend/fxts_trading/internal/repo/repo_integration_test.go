@@ -233,7 +233,7 @@ func TestOpenAppliesTheSchemaIdempotently(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(again.Close)
 
-	for _, table := range []string{"accounts", "orders", "closes"} {
+	for _, table := range []string{"accounts", "orders", "closes", "balance_movements"} {
 		var n int
 		require.NoError(t, db.pool.QueryRow(context.Background(),
 			`SELECT count(*) FROM information_schema.tables WHERE table_name = $1`, table).Scan(&n))
@@ -489,7 +489,7 @@ func TestAPlaceBatchOfRedeliveredOrdersWritesOneRow(t *testing.T) {
 		placeItem(account, order, "EURUSD", "BUY", 100, "9.99999"),
 		placeItem(account, order, "EURUSD", "SELL", 100, "9.99999"),
 		placeItem(fresh, duplicated, "EURUSD", "BUY", 100, "1.08512"),
-		placeItem(fresh, duplicated, "EURUSD", "BUY", 100, "1.08512"),
+		placeItem(fresh, duplicated, "EURUSD", "BUY", 100, "1.99999"),
 	}
 
 	outcomes, err := db.ApplyPlace(context.Background(), items)
@@ -498,6 +498,7 @@ func TestAPlaceBatchOfRedeliveredOrdersWritesOneRow(t *testing.T) {
 		wire.StatusOK, wire.StatusOK, wire.StatusRejected, wire.StatusOK, wire.StatusOK,
 	}, statuses(outcomes))
 	require.Equal(t, []wire.Code{"", "", wire.CodeOrderConflict, "", ""}, codes(outcomes))
+	require.Equal(t, outcomes[3].Data, outcomes[4].Data)
 	require.Equal(t, first[0].Data, outcomes[0].Data,
 		"a replay answers with the stored row, not with the price it was re-priced at")
 
@@ -597,6 +598,8 @@ func TestACloseBatchOfTheSameCloseCreditsOnce(t *testing.T) {
 	first := outcomes[0].Data.(wire.CloseData)
 	second := outcomes[1].Data.(wire.CloseData)
 	require.Equal(t, "1.4880000000", wire.Text(first.BalanceChange.Money))
+	require.Equal(t, first.Symbol, second.Symbol)
+	require.Equal(t, first.MarginReturned, second.MarginReturned)
 	require.Equal(t, first.BalanceChange, second.BalanceChange)
 	require.NotNil(t, first.BalanceAfter, "the copy that wrote the close reports the account's post-state")
 	require.Nil(t, second.BalanceAfter, "the copy that wrote nothing cannot report one")
@@ -1059,7 +1062,7 @@ func TestGatewayRoleSeesViewsAndNothingElse(t *testing.T) {
 
 	// The whole point of the arrangement: the tables stay out of reach, so a bug in
 	// the gateway cannot read or change ledger state the read contract never gave it.
-	for _, table := range []string{"accounts", "orders", "closes"} {
+	for _, table := range []string{"accounts", "orders", "closes", "balance_movements"} {
 		_, err := conn.Exec(ctx, "SELECT count(*) FROM "+table)
 		require.Error(t, err, "%s must not be readable through the view grant", table)
 		require.Contains(t, err.Error(), "permission denied", table)

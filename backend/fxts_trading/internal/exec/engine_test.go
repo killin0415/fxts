@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"uuid"
 
@@ -109,6 +110,10 @@ func (f *fakeApplier) batch(ctx context.Context, items []model.Item) ([]model.Ou
 	}
 	out := make([]model.Outcome, 0, len(items))
 	for _, it := range items {
+		if it.PriceReject != nil {
+			out = append(out, model.Rejected(it, *it.PriceReject))
+			continue
+		}
 		out = append(out, model.OK(it, nil))
 	}
 	return out, nil
@@ -351,7 +356,7 @@ func commandMsgWithSource(ct wire.CommandType, payload json.RawMessage, accountI
 		"command_id":   uuid.NewV7().String(),
 		"command_type": string(ct),
 		"source":       source,
-		"timestamp":    time.Now().UnixNano(),
+		"timestamp":    time.Now().Add(-time.Millisecond).UnixNano(), // producer clock precedes hand-off
 		"payload":      json.RawMessage(payload),
 	})
 	return broker.Message{
@@ -654,7 +659,7 @@ func TestPlaceWithoutAQuoteIsRefused(t *testing.T) {
 
 	events := h.awaitEvents(1)
 	require.Equal(t, string(wire.CodeNoQuote), events[0].ErrorCode)
-	require.Empty(t, h.applier.snapshot(), "a command we cannot price must not reach the database")
+	require.Len(t, h.applier.snapshot(), 1, "check the natural key before refusing a replay on a cold cache")
 }
 
 func TestStaleQuoteIsRefused(t *testing.T) {
@@ -673,7 +678,7 @@ func TestStaleQuoteIsRefused(t *testing.T) {
 	events := h.awaitEvents(1)
 	require.Equal(t, string(wire.CodeQuoteStale), events[0].ErrorCode,
 		"trading against a price nobody is quoting any more is worse than refusing")
-	require.Empty(t, h.applier.snapshot())
+	require.Len(t, h.applier.snapshot(), 1)
 }
 
 // counterValue reads one labelled counter out of the process registry — the same
@@ -838,6 +843,10 @@ func TestShutdownDoesNotAbortAnInFlightTransaction(t *testing.T) {
 }
 
 func TestShutdownLeavesUnfinishedWorkUnacknowledged(t *testing.T) {
+	synctest.Test(t, checkShutdownWithFullQueue)
+}
+
+func checkShutdownWithFullQueue(t *testing.T) {
 	h := newHarness(t, func(e *Engine) {
 		e.MaxMsgs = 100
 		e.MaxAge = time.Hour
@@ -928,9 +937,9 @@ func TestQuoteFromABrokenClockIsDiscarded(t *testing.T) {
 }
 
 func TestQuoteWorkerIgnoresANewerStampOlderBatch(t *testing.T) {
-	h := newHarness(t, nil)
+	cache := quote.NewCache()
 	now := time.Now().UTC()
-	seedQuote(t, h.quotes, "EURUSD", "1.10000", "1.10010", now)
+	seedQuote(t, cache, "EURUSD", "1.10000", "1.10010", now)
 
 	// A batch stamped in the past must not replace a newer price: two quote
 	// publishers can interleave, and last-to-arrive is not last-to-happen.
@@ -941,11 +950,11 @@ func TestQuoteWorkerIgnoresANewerStampOlderBatch(t *testing.T) {
 	require.NoError(t, err)
 	b, err := wire.ParseQuoteBatch(raw)
 	require.NoError(t, err)
-	applied, discarded := h.quotes.Apply(b, 5*time.Second, now)
+	applied, discarded := cache.Apply(b, 5*time.Second, now)
 	require.Zero(t, applied)
 	require.Equal(t, 1, discarded)
 
-	q, ok := h.quotes.Get("EURUSD")
+	q, ok := cache.Get("EURUSD")
 	require.True(t, ok)
 	require.Equal(t, "1.10010", q.Ask.StringFixed(5))
 }

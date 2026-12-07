@@ -1,7 +1,7 @@
 # Database
 
-Trading's own PostgreSQL. One database, three tables, owned entirely by this
-service. The column definitions live in `internal/repo/schema.sql` — that file is
+Trading's own PostgreSQL. One database, three ledger tables and a balance movement
+receipt table, owned entirely by this service. The column definitions live in `internal/repo/schema.sql` — that file is
 the schema and is applied on every start (ADR-0007). This document explains what the
 columns *mean*, why the types are what they are, and what to look at when something
 looks wrong.
@@ -18,7 +18,7 @@ looks wrong.
 
 This is not the gateway's database and must not become one, and it is not the risk
 engine's either. There is no `users` table here, and no foreign key that reaches outside
-these three tables: `user_id` is an opaque owner label that trading stores and never
+this database: `user_id` is an opaque owner label that trading stores and never
 validates (ADR-0009). Both outside services get a read through views and a role with
 SELECT on nothing else, which is the exception spelled out in ADR-0012, ADR-0013 and
 "What other services read" below: they can project these tables, they cannot write them,
@@ -31,7 +31,27 @@ database or schema.
 
 ## Tables
 
+### `balance_movements`
+
+Private, append-only receipts for successful `UPDATE_BALANCE` commands. Each row
+holds the unique command ID, its account/user/source/timestamp/delta and the
+absolute balance and quota returned by the update. The update and receipt commit
+together. Concurrent deliveries serialize by command ID before comparing inputs;
+even a collision between different accounts cannot move money a second time.
+A rejection or rollback leaves no receipt. No read view exposes this table.
+
+Do not prune receipts while the corresponding commands can be replayed. On
+upgrade, stop old consumers and drain/confirm their committed offsets first; an
+old balance has no history from which to reconstruct missing command IDs. Do not
+replay pre-cutover deltas into the new service.
+
 ### `accounts`
+
+Deleting an account must serialize with new positions. First lock the account
+row (the same first lock used by placement); **then** check for open orders in
+a fresh READ COMMITTED statement. The check must see any place that committed
+while the delete waited. If there is an open order the account remains active
+and the delete answers `ACCOUNT_HAS_OPEN_ORDERS`.
 
 One row per trading account. `account_id` is the caller's UUIDv7, and it is the
 idempotency key for `CREATE_ACCOUNT`.
@@ -307,9 +327,9 @@ hit, and `fxts_trading_db_connections` shows what the pool is holding.
 
 - **No `users` table.** Trading does not know what a valid user is, and does not
   pretend to (ADR-0009).
-- **No ledger or dedupe table.** Idempotency comes from the natural keys of the rows a
-  command writes (ADR-0001), so there is no extra write on the hot path and nothing to
-  compact. Command timing rides on the rows themselves (`recv_at`, `commit_at`) rather
+- **No universal dedupe table.** Orders and closes use their natural keys without
+  another write on the order path (ADR-0001). Only balance deltas need independent
+  receipts. Command timing rides on the rows themselves (`recv_at`, `commit_at`) rather
   than a `command_timing` table, because a command that wrote nothing has no timing to
   report and a separate table would have to be kept in step with rows that already
   describe themselves.

@@ -140,8 +140,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		at, cancel := context.WithTimeout(context.Background(), within)
 		defer cancel()
 
-		e.flush(at, batch)
-		acknowledged := at.Err() == nil
+		acknowledged := e.flush(at, batch)
 		if !acknowledged {
 			stranded += len(batch)
 		}
@@ -150,6 +149,18 @@ func (e *Engine) Run(ctx context.Context) error {
 		oldest = time.Time{}
 		metrics.QueueDepth.WithLabelValues(e.Topic).Set(float64(len(e.queue)))
 		return acknowledged
+	}
+
+	flushLive := func() error {
+		if flush(budget) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// No later poll can safely acknowledge this gap. Ending the
+		// consumer session releases the records for broker redelivery.
+		return context.DeadlineExceeded
 	}
 
 	for {
@@ -167,10 +178,14 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			batch = append(batch, u)
 			if len(batch) >= e.MaxMsgs {
-				flush(budget)
+				if err := flushLive(); err != nil {
+					return err
+				}
 			}
 		case <-timer.C:
-			flush(budget)
+			if err := flushLive(); err != nil {
+				return err
+			}
 			timer.Reset(e.MaxAge)
 		case <-ctx.Done():
 			// Intake stopped. Answer everything already read, spending the budget
@@ -254,12 +269,11 @@ func (e *Engine) prepare(m broker.Message) (model.Item, *wire.Event, *wire.Rejec
 
 		q, err := e.quoteAt(item.Symbol, now)
 		if err != nil {
-			return e.reject(item, asReject(err))
-		}
-		item.Price = p.OpenPrice(q)
-		item.Margin = p.Margin(item.Price)
-		if !item.Margin.IsPositive() {
-			return e.reject(item, wire.Rejectf(wire.CodeValidation, "margin computed to %s", item.Margin))
+			r := asReject(err)
+			item.PriceReject = &r
+		} else {
+			item.Price = wire.Scale10(p.OpenPrice(q)) // the price the order row can store
+			item.Margin = p.Margin(item.Price)
 		}
 		// Nothing here decides whether the order is affordable. Quota lives in one
 		// row, and only the transaction that reads it can answer for it — a second
@@ -365,7 +379,7 @@ func (e *Engine) reject(item model.Item, r wire.Reject) (model.Item, *wire.Event
 // flush resolves a batch: places first, then closes, then account commands, each
 // in its own transaction. Ordering places before closes matters — a close whose
 // order was created in the same batch has to be able to see it.
-func (e *Engine) flush(ctx context.Context, batch []unit) {
+func (e *Engine) flush(ctx context.Context, batch []unit) bool {
 	var places, closes, accounts []model.Item
 	for _, u := range batch {
 		switch u.item.Kind {
@@ -412,11 +426,12 @@ func (e *Engine) flush(ctx context.Context, batch []unit) {
 		// them next answers them.
 		logger.L.Warn("flush out of budget, messages left unacknowledged",
 			"topic", e.Topic, "items", len(batch), "err", ctx.Err())
-		return
+		return false
 	}
 	for _, u := range batch {
 		e.resolve(ctx, u.job)
 	}
+	return true
 }
 
 // answerGrace is how long an event is given to reach fx.trades after the work

@@ -67,6 +67,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 	}
 
 	verdicts := make([]placeVerdict, len(items))
+	winner := make(map[uuid.UUID]int, len(items))
 	for i, it := range items {
 		if r, seen := existing[it.OrderID]; seen {
 			if r.AccountID != it.Account || r.Symbol != it.Symbol ||
@@ -84,6 +85,22 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			continue
 		}
 
+		// A duplicate of a previously priced candidate reports what that writer
+		// earns. An earlier unpriceable attempt never claims the order ID.
+		if j, exists := winner[it.OrderID]; exists {
+			w := verdicts[j].item
+			if w.Account != it.Account || w.Symbol != it.Symbol || w.Side != it.Side || w.Amount != it.Amount {
+				verdicts[i] = refusePlace(it, wire.Rejectf(wire.CodeOrderConflict, "order %s already exists with different fields", it.OrderID))
+			} else {
+				verdicts[i] = placeVerdict{state: vFollow, item: it, writer: j}
+			}
+			continue
+		}
+		normalizeReservation(&it)
+		if it.PriceReject != nil {
+			verdicts[i] = refusePlace(it, *it.PriceReject)
+			continue
+		}
 		a, ok := accounts[it.Account]
 		if !ok {
 			verdicts[i] = refusePlace(it, wire.Rejectf(wire.CodeAccountNotFound,
@@ -96,36 +113,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			continue
 		}
 		verdicts[i] = placeVerdict{state: vWaiting, item: it}
-	}
-
-	// The order id is the primary key, so exactly one copy of it can be written.
-	// Settling that before any money is judged matters: a copy that will not be
-	// written must not be counted against the account it claims to trade for.
-	// Same fields means the same command arriving twice; different fields is an id
-	// collision, which replaying cannot resolve.
-	winner := make(map[uuid.UUID]int, len(items))
-	for i, it := range items {
-		v := &verdicts[i]
-		if v.state != vWaiting {
-			continue
-		}
-		j, taken := winner[it.OrderID]
-		if !taken {
-			winner[it.OrderID] = i
-			continue
-		}
-		other := items[j]
-		if other.Account != it.Account || other.Symbol != it.Symbol ||
-			other.Side != it.Side || other.Amount != it.Amount {
-			v.state = vRefuse
-			v.reject = wire.Rejectf(wire.CodeOrderConflict,
-				"order %s already exists with different fields", it.OrderID)
-			continue
-		}
-		// A follower, not an answer yet: what it reports is whatever the copy that
-		// writes this order id ends up reporting, including a refusal.
-		v.state = vFollow
-		v.writer = j
+		winner[it.OrderID] = i
 	}
 
 	// What each account is asked for, counted over the orders this batch will
@@ -136,7 +124,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 		if !ok {
 			continue
 		}
-		it := items[i]
+		it := verdicts[i].item
 		need[it.Account] = need[it.Account].Add(it.Margin)
 	}
 
@@ -157,7 +145,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			continue
 		}
 		v := &verdicts[i]
-		it := items[i]
+		it := v.item
 		if short[it.Account] {
 			v.state = vRefuse
 			v.reject = wire.Rejectf(wire.CodeInsufficientQuota,
@@ -171,7 +159,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 	// Followers report what the copy that wrote their order id reported — the same
 	// success, or the same refusal. Two copies of one command cannot answer twice
 	// with different news.
-	for i, it := range items {
+	for i := range items {
 		v := &verdicts[i]
 		if v.state != vFollow {
 			continue
@@ -182,7 +170,8 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 			continue
 		}
 		v.state = vEcho
-		v.data = placeData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)
+		w := verdicts[v.writer].item
+		v.data = placeData(w.OrderID, w.Symbol, w.Side, w.Amount, w.Price, w.Margin)
 	}
 
 	// Deduct first, with the guard inside the statement. PostgreSQL re-checks it
@@ -219,7 +208,7 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 	for _, id := range ordIDs {
 		i, ok := winner[id]
 		if ok && verdicts[i].state == vWrite {
-			writes = append(writes, items[i])
+			writes = append(writes, verdicts[i].item)
 		}
 	}
 	if len(writes) > 0 {
@@ -256,8 +245,9 @@ func (d *DB) placeTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]mode
 	}
 
 	outcomes := make([]model.Outcome, 0, len(items))
-	for i, it := range items {
+	for i := range items {
 		v := verdicts[i]
+		it := v.item
 		switch v.state {
 		case vWrite:
 			outcomes = append(outcomes, model.OK(v.item, placeData(it.OrderID, it.Symbol, it.Side, it.Amount, it.Price, it.Margin)))
@@ -333,6 +323,7 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 	}
 
 	verdicts := make([]closeVerdict, len(items))
+	winner := make(map[uuid.UUID]int, len(items))
 	for i, it := range items {
 		if _, ok := accounts[it.Account]; !ok {
 			verdicts[i] = refuseClose(it, wire.Rejectf(wire.CodeAccountNotFound,
@@ -373,6 +364,16 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			continue
 		}
 
+		// Only the winning close needs a price. A follower receives the
+		// winner's execution even if the cache changes between items.
+		if j, exists := winner[it.OrderID]; exists {
+			if items[j].CloseID == it.CloseID {
+				verdicts[i] = closeVerdict{state: vFollow, item: it, writer: j}
+			} else {
+				verdicts[i] = refuseClose(it, wire.Rejectf(wire.CodeOrderNotOpen, "order %s was closed by %s, not %s", it.OrderID, items[j].CloseID, it.CloseID))
+			}
+			continue
+		}
 		quote, err := at(r.Symbol, now)
 		if err != nil {
 			// NO_QUOTE and QUOTE_STALE are answers, not accidents: an order on a
@@ -380,34 +381,15 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 			verdicts[i] = refuseClose(it, rejectFromErr(err))
 			continue
 		}
-		it.CloseQuote = closePrice(r.Side, quote)
+		price, refusal := closePrice(r.Side, quote)
+		if refusal != nil {
+			verdicts[i] = refuseClose(it, *refusal)
+			continue
+		}
+		it.CloseQuote = price
 		it.BalanceChange = realizedPnl(r, it.CloseQuote)
 		verdicts[i] = closeVerdict{state: vWrite, item: it}
-	}
-
-	// One position closes exactly once, so at most one copy of an order earns a close
-	// row. A second copy carrying the same close_id is that close arriving twice and
-	// is answered from the copy that writes it; a different close_id is the close-once
-	// violation, which the unique index on closes(order_id) would refuse anyway.
-	winner := make(map[uuid.UUID]int, len(items))
-	for i, it := range items {
-		v := &verdicts[i]
-		if v.state != vWrite {
-			continue
-		}
-		j, taken := winner[it.OrderID]
-		if !taken {
-			winner[it.OrderID] = i
-			continue
-		}
-		if items[j].CloseID == it.CloseID {
-			v.state = vFollow
-			v.writer = j
-			continue
-		}
-		v.state = vRefuse
-		v.reject = wire.Rejectf(wire.CodeOrderNotOpen,
-			"order %s was closed by %s, not %s", it.OrderID, items[j].CloseID, it.CloseID)
+		winner[it.OrderID] = i
 	}
 
 	// A follower reports the numbers the winner credited. Nothing here re-reads the
@@ -419,8 +401,8 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 		}
 		w := verdicts[v.writer]
 		v.state = vEcho
-		v.data = closeData(it.CloseID, it.OrderID, it.Symbol,
-			w.item.CloseQuote, w.item.BalanceChange, it.Margin, nil)
+		v.data = closeData(it.CloseID, it.OrderID, w.item.Symbol,
+			w.item.CloseQuote, w.item.BalanceChange, w.item.Margin, nil)
 	}
 
 	// The close-once guard, in one statement over the accepted subset. The rows are
@@ -553,11 +535,19 @@ func (d *DB) closeTx(ctx context.Context, tx pgx.Tx, items []model.Item, at mode
 // closePrice is the price a position closes at: a long buys back at the ask, a
 // short sells into the bid. Using the wrong side of the book would credit a price
 // that never existed.
-func closePrice(side string, q wire.Quote) wire.Money {
+func closePrice(side string, q wire.Quote) (wire.Money, *wire.Reject) {
+	price := q.Ask.Money
 	if side == wire.SideSell {
-		return q.Bid.Money
+		price = q.Bid.Money
 	}
-	return q.Ask.Money
+	// The open row and the close row use this same precision: calculating
+	// from an 11th decimal that neither row can store fabricates PnL.
+	price = wire.Scale10(price)
+	if !price.IsPositive() {
+		r := wire.Rejectf(wire.CodeValidation, "close quote rounds to %s", price)
+		return wire.Zero, &r
+	}
+	return price, nil
 }
 
 // realizedPnl is what the balance gains or loses when a position closes: the move
@@ -572,8 +562,8 @@ func realizedPnl(r orderRow, closeQuote wire.Money) wire.Money {
 	return move.Mul(wire.FromInt(r.Amount))
 }
 
-// ApplyAccount runs CREATE_ACCOUNT, UPDATE_BALANCE and DELETE_ACCOUNT as one
-// pipelined transaction: no COPY needed, and the guard lives in each statement.
+// ApplyAccount runs CREATE_ACCOUNT, UPDATE_BALANCE and DELETE_ACCOUNT in one
+// transaction: no COPY needed, and the guard lives in each statement.
 //
 // Unlike places and closes, this batch is all-or-nothing. Its guards refuse for
 // reasons a read cannot pre-decide — an update against an account that is not
@@ -594,83 +584,18 @@ func (d *DB) ApplyAccount(ctx context.Context, items []model.Item) ([]model.Outc
 }
 
 func (d *DB) accountTx(ctx context.Context, tx pgx.Tx, items []model.Item) ([]model.Outcome, error) {
-	now := time.Now().UnixNano()
-	var batch pgx.Batch
-	for _, it := range items {
-		switch it.Kind {
-		case model.KindCreate:
-			// ON CONFLICT DO UPDATE with a no-op assignment still returns the
-			// existing row, which is how a replay is recognized without a second
-			// round trip: the created_at we get back tells us whether we wrote it.
-			batch.Queue(`
-				INSERT INTO accounts (account_id, user_id, balance, quota, status, created_at, updated_at)
-				VALUES ($1, $2, $3, $3, 'ACTIVE', $4, $4)
-				ON CONFLICT (account_id) DO UPDATE SET user_id = accounts.user_id
-				RETURNING user_id, balance, quota, created_at`,
-				pguuid.To(it.Account), pguuid.To(it.UserID),
-				toNumeric(it.Balance), int64(it.Command.Timestamp))
-		case model.KindUpdate:
-			batch.Queue(`
-				UPDATE accounts
-				   SET balance = balance + $1, quota = quota + $1, updated_at = $2
-				 WHERE account_id = $3 AND status = 'ACTIVE'
-				 RETURNING balance, quota`,
-				toNumeric(it.Delta), now, pguuid.To(it.Account))
-		case model.KindDelete:
-			// Only open orders block a deletion. Closes are history, and refusing
-			// them would mean an account that ever traded could never be removed.
-			batch.Queue(`
-				UPDATE accounts
-				   SET status = 'DELETED', updated_at = $2
-				 WHERE account_id = $1 AND status = 'ACTIVE'
-				   AND NOT EXISTS (
-				       SELECT 1 FROM orders
-				        WHERE orders.account_id = accounts.account_id
-				          AND orders.status = 'OPEN')
-				 RETURNING balance, quota`,
-				pguuid.To(it.Account), now)
-		}
-	}
-
-	br := tx.SendBatch(ctx, &batch)
-	defer br.Close()
-
+	// Provisioning commands may depend on earlier commands in the batch. Use
+	// the same receipt and guard logic as the drain, in the same transaction.
 	outcomes := make([]model.Outcome, 0, len(items))
 	for _, it := range items {
-		var balance, quota pgtype.Numeric
-		var duplicate bool
-
-		if it.Kind == model.KindCreate {
-			var rawUser pgtype.UUID
-			var createdAt int64
-			if err := br.QueryRow().Scan(&rawUser, &balance, &quota, &createdAt); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return nil, fmt.Errorf("%w: create %s returned nothing", model.ErrRollback, it.Account)
-				}
-				return nil, err
-			}
-			if pguuid.MustFrom(rawUser) != it.UserID {
-				return nil, fmt.Errorf("%w: account %s already belongs to another user",
-					model.ErrRollback, it.Account)
-			}
-			duplicate = createdAt != int64(it.Command.Timestamp)
-		} else {
-			if err := br.QueryRow().Scan(&balance, &quota); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					// Which guard failed is invisible from here, so the batch rolls
-					// back and the drain diagnoses it exactly.
-					return nil, fmt.Errorf("%w: guard refused %s on account %s",
-						model.ErrRollback, it.Command.CommandType, it.Account)
-				}
-				return nil, err
-			}
-		}
-
-		m, err := moneyPairFrom(balance, quota)
+		o, _, err := d.accountOne(ctx, tx, it)
 		if err != nil {
 			return nil, err
 		}
-		outcomes = append(outcomes, model.OK(it, accountData(it.Account, m, it, duplicate)))
+		if o.Status != wire.StatusOK {
+			return nil, fmt.Errorf("%w: %s on account %s: %v", model.ErrRollback, it.Command.CommandType, it.Account, o.Err)
+		}
+		outcomes = append(outcomes, o)
 	}
 	return outcomes, nil
 }

@@ -15,7 +15,7 @@ standalone — and the commands are the ones that produced the quoted output.
 | | |
 |---|---|
 | One binary | `go build ./cmd/tradingd`. The Kafka and Pulsar clients are both compiled in; `MQ_KIND` picks one at startup, so the artifact deployed to either broker is the same artifact. |
-| A PostgreSQL it can write | `DATABASE_URL`, no default. The service applies `internal/repo/schema.sql` on every start (ADR-0007) and owns three tables: `accounts`, `orders`, `closes`. |
+| A PostgreSQL it can write | `DATABASE_URL`, no default. The service applies `internal/repo/schema.sql` on every start (ADR-0007) and owns `accounts`, `orders`, `closes` and the private `balance_movements` receipts. |
 | A broker it can produce to and consume from | `KAFKA_BROKERS` or `PULSAR_URL` plus `PULSAR_ADMIN_URL`, no default. Four topics plus three dead-letter topics, listed below. The service asks the broker whether they exist and refuses to start if one is missing; it never creates one (docs/adr/fxts_common/0003). |
 | A clock that agrees with the senders | `CMD_MAX_AGE`, `CMD_MAX_SKEW` and `QUOTE_MAX_AGE` all compare received timestamps to this process's clock. |
 | One port | `HOST:DEBUG_PORT`, serving `/healthz`, `/readyz`, `/metrics`, `/debug/pprof/`. Nothing trades on it. |
@@ -27,6 +27,13 @@ nothing is worse than one that is not running.
 Build it from a pinned commit and record that commit in your deployment metadata: the
 wire contract is versioned (`docs/fxts_common/MESSAGES.md`, "Versioning") and this binary refuses
 what it cannot parse instead of guessing at a newer sender.
+
+**Upgrade boundary for balance receipts.** Pause balance command producers and
+drain old consumers through their committed offsets before switching writers.
+Start the new fleet against the same database; startup creates the receipt table.
+Do not run mixed old/new trading writers or reset offsets across the cutover:
+commands applied by an old writer have no receipt. Keep receipts in backups
+alongside their account rows; do not truncate them during failover.
 
 ## Pointing it at an existing PostgreSQL
 
@@ -48,7 +55,7 @@ ERROR startup failed err=repo: apply schema: ERROR: column "user_id" does not ex
 
 **A dedicated database** — the simplest thing, and the shape `docs/fxts_trading/DATABASE.md` assumes.
 Trading never validates a `user_id` it receives and has no foreign key reaching outside
-its three tables (ADR-0009), so keeping it in its own database is the only thing that
+its own tables (ADR-0009), so keeping it in its own database is the only thing that
 keeps that promise true.
 
 ```sql
@@ -75,7 +82,7 @@ CREATE SCHEMA trading AUTHORIZATION fxts_trading_app;
 `CREATE SCHEMA` needs `CREATE` on the database, so either run it as the database's owner
 once, or `GRANT CREATE ON DATABASE … TO fxts_trading_app` and let whoever deploys create
 it. Owning the schema is enough from then on: it is what lets the app role create and
-alter its own three tables, without `CREATE` on `public` and without a second application
+alter its own tables, without `CREATE` on `public` and without a second application
 being able to alter them.
 
 Put the schema in the DSN, since `schema.sql` does not qualify its own names:

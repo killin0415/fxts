@@ -2,7 +2,7 @@
 --
 -- Idempotent by design: every statement is IF NOT EXISTS, so booting against a
 -- fresh database and booting against a populated one run the same SQL. There is
--- no migration tool here on purpose — the service owns exactly these three tables
+-- no migration tool here on purpose — the service owns its ledger tables and balance movement receipts
 -- and nothing else. See docs/adr/fxts_trading/0007-schema-is-idempotent-startup-sql.md.
 --
 -- Timestamps are bigint Unix nanoseconds, not timestamptz. They come from the
@@ -32,6 +32,19 @@ CREATE TABLE IF NOT EXISTS accounts (
         CHECK (status IN ('ACTIVE', 'DELETED')),
     created_at bigint NOT NULL,
     updated_at bigint NOT NULL
+);
+
+-- One receipt per applied UPDATE_BALANCE. Never delete or rebuild these from
+-- account balances: the post-state belongs to the command, not the current row.
+CREATE TABLE IF NOT EXISTS balance_movements (
+    command_id    uuid PRIMARY KEY,
+    account_id    uuid NOT NULL REFERENCES accounts(account_id),
+    user_id       uuid NOT NULL,
+    source        text NOT NULL,
+    command_at    bigint NOT NULL,
+    delta         numeric(38, 10) NOT NULL,
+    balance_after numeric(38, 10) NOT NULL,
+    quota_after   numeric(38, 10) NOT NULL
 );
 
 -- Lookups by user are the common read (an operator listing one user's accounts),

@@ -77,13 +77,15 @@ opens and closes at the ask, a SELL at the bid.
 ## Reliability
 
 At-least-once in both directions, with the row's own primary key as the idempotency
-key. No dedupe ledger, no transactional producer, no DLQ for failures.
+key for orders and closes. Each successful balance delta instead has a private
+receipt keyed by `command_id`. No transactional producer and no DLQ for failures.
 
 - Acknowledge after the transaction commits *and* after the `fx.trades` publish.
 - `account_id`, `order_id`, `close_id` are caller-supplied UUIDv7s and the service
   never mints an id, so redelivery collides with the row it already wrote and is
-  answered `OK` from the stored row — never recomputed at a price that has moved. A
-  replay reports `data.duplicate: true` and omits the post-state it did not read.
+  answered `OK` from the stored row — never recomputed at a price that has moved. A create
+  replay reports `data.duplicate: true`; a close replay omits post-state. A balance
+  movement replay returns the absolute post-state stored in its receipt.
 - A publish failure is logged, counted (`fxts_trading_produce_failures_total`) and dropped:
   the row is the durable record, so a lost event is recoverable from `orders` and
   `closes` (`docs/adr/fxts_trading/0008`).
@@ -177,7 +179,7 @@ wrong, incomplete, or unsafe to follow literally.
 ## What is deliberately not here
 
 - No margin call, no clamping, no per-symbol leverage table.
-- No transactional producer, no ledger table, no retry or DLQ for business failures.
+- No transactional producer, no universal command ledger, no retry or DLQ for business failures.
 - No `user_id` validation: trading owns its own database and has no way to know what a
   user is (`docs/adr/fxts_trading/0009`).
 - No retention policy for `closes`; that decision belongs in an ADR, not in code.

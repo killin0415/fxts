@@ -75,6 +75,8 @@ type Item struct {
 	Amount  int64
 	Price   wire.Money // recorded order_quote
 	Margin  wire.Money
+	// A failed price lookup refuses a new order, but cannot undo a stored one.
+	PriceReject *wire.Reject
 
 	// CLOSE_ORDER / FORCE_CLOSE
 	CloseID uuid.UUID

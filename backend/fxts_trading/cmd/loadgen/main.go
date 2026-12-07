@@ -460,9 +460,10 @@ func newGenerator(p broker.Producer, res *results, c envConfig, accounts, symbol
 // symbol, random-walking. A constant price would make every close zero P&L, which
 // is fine for latency and useless for spotting arithmetic errors.
 func (g *generator) startQuotes(ctx context.Context) {
+	rng := rand.New(rand.NewSource(time.Now().UnixNano())) // owned only by the price feed
 	prices := make(map[string]float64, len(g.symbols))
 	for _, s := range g.symbols {
-		prices[s] = 1 + float64(g.rnd.Intn(200))/100
+		prices[s] = 1 + float64(rng.Intn(200))/100
 	}
 	go func() {
 		t := time.NewTicker(200 * time.Millisecond)
@@ -475,7 +476,7 @@ func (g *generator) startQuotes(ctx context.Context) {
 			}
 			batch := wire.QuoteBatch{Timestamp: time.Now().UnixNano()}
 			for _, s := range g.symbols {
-				mid := prices[s] * (1 + (g.rnd.Float64()-0.5)*0.001)
+				mid := prices[s] * (1 + (rng.Float64()-0.5)*0.001)
 				prices[s] = mid
 				batch.Quotes = append(batch.Quotes, wire.Quote{
 					Symbol: s,
