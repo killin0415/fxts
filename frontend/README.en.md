@@ -20,8 +20,8 @@ The interface is in Traditional Chinese. The steps below include the labels show
 ## Day 5 offline rehearsal
 
 1. Sign in with `demo` / `demo` and select **主要帳戶** (Main account).
-2. Select EURUSD and **買入** (Buy), enter `2000`, and click **送出訂單** (Submit order). The screen first shows that the request is awaiting a result. About a second later it confirms the open position. Available quota falls from USD 24,841.43 to USD 24,624.39.
-3. Under **未平倉** (Open positions), find the 2,000-unit EURUSD position marked **剛開倉** (Just opened). Click **平倉** (Close position), verify the account, currency pair, and amount, then click **確認平倉** (Confirm close). The app switches to **平倉紀錄** (Closed positions) and highlights the position. Realized P&L is USD -0.08 and available quota is USD 24,841.35.
+2. Select EURUSD and **買入** (Buy), enter `2000`, and click **送出訂單** (Submit order). The screen first shows that the request is awaiting a result. About a second later it confirms the open position. Available quota falls from USD 24,891.48 to USD 24,674.44.
+3. Under **未平倉** (Open positions), find the 2,000-unit EURUSD position marked **剛開倉** (Just opened). Click **平倉** (Close position), verify the account, currency pair, and amount, then click **確認平倉** (Confirm close). The app switches to **平倉紀錄** (Closed positions) and highlights the position. Realized P&L is USD 0.00 and available quota is USD 24,891.48.
 4. If a submitted order does not appear in time, its result stays unconfirmed. Click **重新查詢** (Refresh orders). If the submit request failed to return a result, check the order list before deciding whether to submit another order.
 
 ## Day 4 UI checks
@@ -55,7 +55,7 @@ Once a local Gateway is running, execute the following from the frontend directo
 npm run dev:gateway
 ```
 
-Vite proxies `/api/*` to `http://127.0.0.1:8080` so the browser can keep using the frontend origin. This command starts the frontend only. To start the backend, follow the [FXTS backend README](https://github.com/kurotail/fxts/blob/ed42a35/README.md#getting-a-stack-up) and use the project's patched Go toolchain.
+Vite proxies `/api/*` to `http://127.0.0.1:8080` so the browser can keep using the frontend origin. This command starts the frontend only. To start the backend, follow the [FXTS backend README](../README.md#getting-a-stack-up) and use Go 1.27.3.
 
 To use a team test Gateway, create a Git-ignored `.env.gateway.local` file with its API base URL, then restart `npm run dev:gateway`:
 
@@ -77,4 +77,4 @@ Tokens are held in memory. Reloading the page requires signing in again. Trading
 - [ ] Live quotes use `GET /quotes`, polled once a second; the quote source has to keep publishing `fx.quotes`, or the list empties once the freshness window passes.
 - [ ] For live rejection details or a KRM liquidation demo, confirm the browser streaming setup.
 
-Keep test passwords and tokens out of environment files and the repository. See the [Gateway README](https://github.com/kurotail/fxts/blob/ed42a35/backend/fxts_gateway/README.md) and [Gateway API contract](https://github.com/kurotail/fxts/blob/ed42a35/docs/fxts_gateway/API.md).
+Keep test passwords and tokens out of environment files and the repository. See the [Gateway README](../backend/fxts_gateway/README.md) and [Gateway API contract](../docs/fxts_gateway/API.md).

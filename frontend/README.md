@@ -18,8 +18,8 @@ npm run dev
 ## Day 5 離線彩排
 
 1. 使用 `demo`／`demo` 登入，選「主要帳戶」。
-2. 選 EURUSD、買入，輸入 `2000`，按「送出訂單」。先看到「已送出，等待交易結果」，約一秒後顯示「開倉已確認」。可用額度從 USD 24,841.43 降到 USD 24,624.39。
-3. 在「未平倉」找到標記「剛開倉」的 2,000 單位 EURUSD 持倉。按「平倉」，在確認視窗核對帳戶、幣對和數量，再按「確認平倉」。系統切到「平倉紀錄」並標記該筆，已實現損益為 USD -0.08，可用額度回到 USD 24,841.35。
+2. 選 EURUSD、買入，輸入 `2000`，按「送出訂單」。先看到「已送出，等待交易結果」，約一秒後顯示「開倉已確認」。可用額度從 USD 24,891.48 降到 USD 24,674.44。
+3. 在「未平倉」找到標記「剛開倉」的 2,000 單位 EURUSD 持倉。按「平倉」，在確認視窗核對帳戶、幣對和數量，再按「確認平倉」。系統切到「平倉紀錄」並標記該筆，已實現損益為 USD 0.00，可用額度回到 USD 24,891.48。
 4. 若訂單沒有及時出現在查詢結果，畫面保留未確認狀態，可按「重新查詢」。送單連線失敗時，先查結果再決定是否重送。
 
 ## Day 4 介面驗收
@@ -55,7 +55,7 @@ npm run build
 
 ## Gateway 整合
 
-在本機啟動真 Gateway 後，從前端資料夾執行 `npm run dev:gateway`。前端開發伺服器會將 `/api/*` 轉送到 `http://127.0.0.1:8080`，瀏覽器繼續使用同一個來源。這個指令啟動的是前端，後端仍須先依 [FXTS 後端 README](https://github.com/kurotail/fxts/blob/ed42a35/README.md#getting-a-stack-up) 啟動，並使用該專案指定的客製 Go 工具鏈。
+在本機啟動真 Gateway 後，從前端資料夾執行 `npm run dev:gateway`。前端開發伺服器會將 `/api/*` 轉送到 `http://127.0.0.1:8080`，瀏覽器繼續使用同一個來源。這個指令啟動的是前端，後端仍須先依 [FXTS 後端 README](../README.md#getting-a-stack-up) 啟動，並使用專案指定的 Go 1.27.3。
 
 若團隊提供測試 Gateway，建立未納入 Git 的 `.env.gateway.local`，放入 `FXTS_DEV_GATEWAY_TARGET=https://你的測試網址`，再執行 `npm run dev:gateway`。填 API 位址（預設埠 8080），監控埠 8084 只供健康檢查。一般 `npm run dev` 仍預設使用模擬資料。Vite 的轉送只用於開發，正式部署要由同源代理路由 API，或設定可從瀏覽器存取且允許跨來源的 Gateway。
 
@@ -63,4 +63,4 @@ npm run build
 
 目前 API client 對應登入、刷新、登出、帳戶、指定帳戶的第一頁訂單、報價快照，以及 `POST /orders` 的開倉與平倉。讀取遇到 `401 token_expired` 時會共用一次刷新，之後各重試一次。送單只發一次，`202 pending` 後以有限次 REST 查詢確認結果。若結果不在第一頁或後端拒單未寫入訂單紀錄，前端無法用目前的 REST 查詢判定結果。Token 只保留在記憶體，重載頁面需重新登入。交易帳戶由 Gateway 維運工具預先建立。報價每秒查一次 `GET /quotes`：瀏覽器無法在 WebSocket 握手階段帶 Authorization header，所以頁面讀價格只能走這個端點（`docs/adr/fxts_gateway/0018`）；兩條 WebSocket 的即時事件仍需團隊先確定瀏覽器可用的串法。
 
-參考 [Gateway README](https://github.com/kurotail/fxts/blob/ed42a35/backend/fxts_gateway/README.md) 與 [Gateway API 契約](https://github.com/kurotail/fxts/blob/ed42a35/docs/fxts_gateway/API.md)。
+參考 [Gateway README](../backend/fxts_gateway/README.md) 與 [Gateway API 契約](../docs/fxts_gateway/API.md)。

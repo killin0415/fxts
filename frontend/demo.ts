@@ -1,17 +1,18 @@
 import { isValidOrderAmount } from './gateway.ts'
 import type { Account, Order, OrderCommand, Quote } from './gateway.ts'
+import { moneyText, units } from './money.ts'
 
 const createdAt = '2026-11-27T05:00:00Z'
 const accounts: Account[] = [
   { account_id: 'demo-main', alias: '主要帳戶', status: 'active', balance: '25000.00',
-    quota: '24841.43', open_orders: 1, used_margin: '158.57', provisioned: true, created_at: createdAt },
+    quota: '24891.48', open_orders: 1, used_margin: '108.52', provisioned: true, created_at: createdAt },
   { account_id: 'demo-krm', alias: 'KRM 情境帳戶', status: 'active', balance: '15000.00',
     quota: '5000.00', open_orders: 1, used_margin: '10000.00', provisioned: true, created_at: createdAt },
 ]
 
 const orders: Order[] = [
   { order_id: 'demo-01', account_id: 'demo-main', symbol: 'EURUSD', side: 'buy',
-    amount: 1000, status: 'open', open_price: '1.08520', margin: '158.57',
+    amount: 1000, status: 'open', open_price: '1.08520', margin: '108.52',
     created_at: createdAt, close: null },
   { order_id: 'demo-02', account_id: 'demo-main', symbol: 'GBPUSD', side: 'sell',
     amount: 1000, status: 'closed', open_price: '1.26640', margin: '126.64',
@@ -47,6 +48,7 @@ export function createDemoFetch(
   let accessExpired = false
   let nextOrderNumber = 0
   let demoOrders = [...orders]
+  const balances = new Map(accounts.map(account => [account.account_id, units(account.balance!)]))
   const queued = new Map<string, Order>()
   let orderReadFailed = false
   let timedOut = false
@@ -58,19 +60,15 @@ export function createDemoFetch(
   }
 
   function accountSnapshot(account: Account): Account {
-    const positions = demoOrders.filter(order => order.account_id === account.account_id)
-    const open = positions.filter(order => order.status === 'open')
-    const margin = open.reduce((sum, order) => sum + Number(order.margin), 0)
-    const settled = positions.reduce((sum, order) => {
-      const pnl = order.close?.created_at !== createdAt ? order.close?.balance_change : null
-      return sum + Number(pnl ?? 0)
-    }, 0)
-    const balance = Number(account.balance) + settled
-    return { ...account, balance: balance.toFixed(2), quota: (balance - margin).toFixed(2),
-      open_orders: open.length, used_margin: margin.toFixed(2) }
+    const open = demoOrders.filter(order => order.account_id === account.account_id && order.status === 'open')
+    const margin = open.reduce((sum, order) => sum + units(order.margin), 0n)
+    const balance = balances.get(account.account_id)!
+    return { ...account, balance: moneyText(balance), quota: moneyText(balance - margin),
+      open_orders: open.length, used_margin: moneyText(margin) }
   }
 
   function applyQueuedOrder(order: Order) {
+    if (order.close) balances.set(order.account_id, balances.get(order.account_id)! + units(order.close.balance_change))
     demoOrders = order.status === 'closed'
       ? demoOrders.map(current => current.order_id === order.order_id ? order : current)
       : [order, ...demoOrders]
@@ -88,14 +86,18 @@ export function createDemoFetch(
       const quote = demoQuotes.find(item => item.symbol === command.symbol)
       if (!quote) return fail(422, 'validation_failed', '找不到該幣對的示範報價。')
       const openPrice = command.side === 'buy' ? quote.ask : quote.bid
-      const margin = Number(openPrice) * command.amount / 10
-      if (margin > Number(accountSnapshot(account).quota)) {
+      const margin = (units(openPrice) * BigInt(command.amount) + 5n) / 10n
+      let available = units(accountSnapshot(account).quota!)
+      for (const pending of queued.values()) {
+        if (pending.account_id === account.account_id && pending.status === 'open') available -= units(pending.margin)
+      }
+      if (margin > available) {
         return fail(422, 'insufficient_quota', '示範帳戶的可用額度不足。')
       }
       result = {
         order_id: 'demo-trade-' + ++nextOrderNumber, account_id: account.account_id,
         symbol: command.symbol, side: command.side, amount: command.amount,
-        status: 'open', open_price: openPrice, margin: margin.toFixed(2), created_at: now, close: null,
+        status: 'open', open_price: openPrice, margin: moneyText(margin), created_at: now, close: null,
       }
     } else if (command.action === 'close') {
       const order = demoOrders.find(item => item.order_id === command.order_id && item.account_id === account.account_id)
@@ -104,12 +106,13 @@ export function createDemoFetch(
       }
       const quote = demoQuotes.find(item => item.symbol === order.symbol)
       if (!quote) return fail(422, 'validation_failed', '找不到該幣對的示範報價。')
-      const closePrice = order.side === 'buy' ? quote.bid : quote.ask
-      const sign = order.side === 'buy' ? 1 : -1
-      const pnl = sign * (Number(closePrice) - Number(order.open_price)) * order.amount
+      // This simulator's contract (MESSAGES.md) marks longs at ask and shorts at bid.
+      const closePrice = order.side === 'buy' ? quote.ask : quote.bid
+      const sign = order.side === 'buy' ? 1n : -1n
+      const pnl = sign * (units(closePrice) - units(order.open_price)) * BigInt(order.amount)
       result = { ...order, status: 'closed', close: {
         close_id: 'demo-close-' + ++nextOrderNumber, source: 'GATEWAY_USER', close_price: closePrice,
-        balance_change: pnl.toFixed(2), created_at: now,
+        balance_change: moneyText(pnl), created_at: now,
       } }
     } else {
       return fail(422, 'validation_failed', '不支援此下單操作。')

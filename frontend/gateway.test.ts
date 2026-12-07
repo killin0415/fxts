@@ -2,6 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createAuthenticatedGateway, createGateway } from './gateway.ts'
 import { createDemoFetch } from './demo.ts'
+import { currency } from './money.ts'
+
+test('USD display preserves cents beyond the binary float precision limit', () => {
+  assert.equal(currency('9007199254740993.0100000000'), '$9,007,199,254,740,993.01')
+  assert.equal(currency('-0.0050000000'), '-$0.01')
+  assert.equal(currency(null), '—')
+})
 
 test('demo login returns accounts and isolates orders by selected account', async () => {
   const api = createGateway('/api', createDemoFetch())
@@ -83,7 +90,35 @@ test('an accepted demo order can be found after processing and then closed', asy
     order_id: placed.order_id }), placed)
   assert.equal((await read())?.status, 'open')
   assert.equal((await read())?.status, 'closed')
-  assert.equal((await read())?.close?.close_price, '1.08518')
+  assert.equal((await read())?.close?.close_price, '1.08522',
+    'trading closes a long at ask; the fixed demo market has not moved')
+  assert.equal(Number((await read())?.close?.balance_change), 0)
+})
+
+test('accepted demo orders reserve collateral even before the list is polled', async () => {
+  const api = createGateway('/api', createDemoFetch())
+  const { access_token: token } = await api.login('demo', 'demo')
+  const command = { action: 'place', account_id: 'demo-main', symbol: 'EURUSD',
+    side: 'buy', amount: 200000 } as const
+  await api.submitOrder(token, command)
+  await assert.rejects(api.submitOrder(token, command), { code: 'insufficient_quota' })
+})
+
+test('demo uses the ledger scale for sub-cent collateral and closes a short at bid', async () => {
+  const api = createGateway('/api', createDemoFetch())
+  const { access_token: token } = await api.login('demo', 'demo')
+  const account = async () => (await api.accounts(token)).items[0]
+  const before = await account()
+  const receipt = await api.submitOrder(token, { action: 'place', account_id: before.account_id,
+    symbol: 'GBPUSD', side: 'sell', amount: 1 })
+  await api.orders(token, before.account_id)
+  const placed = (await api.orders(token, before.account_id)).items.find(o => o.order_id === receipt.order_id)!
+  assert.equal(placed.margin, '0.1264100000')
+  await api.submitOrder(token, { action: 'close', account_id: before.account_id, order_id: receipt.order_id })
+  await api.orders(token, before.account_id)
+  const closed = (await api.orders(token, before.account_id)).items.find(o => o.order_id === receipt.order_id)!
+  assert.equal(closed.close?.close_price, '1.26410')
+  assert.deepEqual(await account(), before)
 })
 
 test('placing an order rejects fractional quantities', async () => {

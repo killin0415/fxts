@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { createAuthenticatedGateway, createGateway, GatewayError, isValidOrderAmount, MAX_ORDER_AMOUNT } from './gateway.ts'
 import type { Account, Order, OrderCommand, Quote, Session } from './gateway.ts'
 import { createDemoFetch } from './demo.ts'
+import { currency } from './money.ts'
 import './style.css'
 
 const demo = import.meta.env.VITE_DEMO_MODE !== 'false'
@@ -17,7 +18,6 @@ const demoScenario = demoCase === 'empty' || demoCase === 'orders-error' ||
 const api = demo
   ? createGateway('/api', createDemoFetch({ sessionState: demoSessionState, scenario: demoScenario }))
   : createGateway(gatewayUrl)
-const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 const quantity = new Intl.NumberFormat('en-US')
 
 function message(error: unknown) {
@@ -30,10 +30,6 @@ function message(error: unknown) {
   }
   if (error instanceof DOMException && error.name === 'TimeoutError') return '連線逾時，請稍後重試。'
   return '無法連線到 Gateway，請確認服務網址和網路連線。'
-}
-
-function currency(value: string | null | undefined) {
-  return value == null ? '—' : usd.format(Number(value))
 }
 
 // The Gateway stamps a price with the batch that carried it and drops anything older than
