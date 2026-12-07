@@ -8,10 +8,10 @@
 #
 #   podman build -v "$(go env GOMODCACHE):/go/pkg/mod" \
 #     -f deploy/local/Dockerfile.gateway -t fxts-local-gateway:local .
-FROM docker.io/library/golang:1.27-alpine AS build
+FROM docker.io/library/golang:1.27.3-alpine AS build
 
 ENV CGO_ENABLED=0 \
-    GOFLAGS="-mod=mod -buildvcs=false"
+    GOFLAGS="-mod=readonly -buildvcs=false"
 
 WORKDIR /src/backend/fxts_common
 COPY backend/fxts_common ./
@@ -22,7 +22,8 @@ COPY backend/fxts_gateway ./
 # Both binaries from one image: cmd/server is the service, and the same image is what
 # compose's `provision` one-shot runs as cmd/accountctl. Two images of the same module
 # would be two things to keep in step.
-RUN  go build -o /out/server ./cmd/server \
+RUN go mod edit -replace github.com/kurotail/fxts/backend/fxts_common=../fxts_common \
+  && go build -o /out/server ./cmd/server \
   && go build -o /out/accountctl ./cmd/accountctl
 
 FROM docker.io/library/alpine:3.22

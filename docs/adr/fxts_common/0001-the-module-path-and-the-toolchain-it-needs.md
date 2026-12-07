@@ -100,3 +100,11 @@ above states change with the layout; the reasons underneath them do not.
   once every repository pins a tag no longer describes the workspace: the services pin tags
   and the file remains, because what it is for now is that a change to the shared module is
   testable against all three services before it is tagged.
+
+## Amendment: the released Go toolchain
+
+The [official Go 1.27.3 distribution](https://go.dev/dl/#go1.27.3) ships
+`src/uuid`. The release archive and its published SHA-256 were checked during
+the codebase review; its `uuid.go` matched the installed copy used to test all
+four modules. The earlier requirement for a patched distribution no longer
+applies. The module version and the bare `uuid` import do not change.

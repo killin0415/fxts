@@ -37,9 +37,11 @@ into the build, and a compose `build:` step cannot mount anything. `podman compo
 --build` produces the same images, slowly.
 
 To rebuild one thing after editing it, `./build.sh trading` or `./build.sh gateway`, then
-`podman compose up -d`. The nginx image contains a copy of `frontend/dist`, so after `npm run
-build` in `frontend/` it needs `./build.sh nginx`; that build must carry
-`VITE_GATEWAY_URL=/api/v1`, which is what `frontend/.env` holds in a local checkout.
+`podman compose up -d`. After changing the frontend, run `./build.sh nginx` and
+recreate nginx. Its build installs the locked frontend dependencies and compiles
+the real Gateway client with `VITE_DEMO_MODE=false` and `VITE_GATEWAY_URL=/api/v1`.
+It never needs a host `frontend/dist` or `.env`. A standalone `npm run build`
+in a clean `frontend/` checkout still produces the demo.
 
 Recreating the gateway changes its address, and nginx resolved `gateway` when it started, so
 an `--force-recreate gateway` wants `--force-recreate nginx` in the same command or the

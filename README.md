@@ -1,9 +1,8 @@
 # fxts
 
-A margin-trading backend, as four Go modules in one repository. Nothing at the root is a
-module, a service, or a build: `backend/` holds the four, and each is built, tested, and
-deployed on its own. What the root holds is the vocabulary the four share and the record of
-why it is that way — `GLOSSARY.md` and `docs/`.
+A margin-trading simulator: four independently built Go modules in `backend/`,
+a browser client and offline demo in [frontend/](frontend/README.md), and a
+[local container stack](deploy/local/README.md). The root is not a Go module.
 
 ## The four modules
 
@@ -38,7 +37,9 @@ liquidation is decided from the book and never waits on a row it has no business
 | `<topic>.dlq` | 1 | as received | trading | operators |
 
 Delivery is at-least-once in both directions, and the caller-supplied UUIDv7 ids are the
-primary keys — that is the whole idempotency mechanism (`docs/adr/fxts_trading/0001`). Money
+primary keys. Orders, closes and accounts have natural IDs; a balance delta has
+no natural row, so trading also records its `command_id` in an immutable movement
+receipt (`docs/fxts_trading/DATABASE.md`). Money
 is a decimal string with exactly `wire.Scale` (10) decimals on the wire and `numeric(38,10)`
 in Postgres, never a float (`docs/adr/fxts_common/0005`). The message shapes are defined
 once, in `backend/fxts_common/wire`, and written out in `docs/fxts_common/MESSAGES.md`.
@@ -146,10 +147,9 @@ tag selects nothing. The gateway's `internal/repo` tests take their endpoints fr
 environment instead of a default: three DSNs, because seeding a row has to come from
 trading's owner credentials while the read goes through the read-only role.
 
-The toolchain is `go 1.27.3`, and every file in this family imports the standard library's
-UUID package as a bare `import "uuid"`. That resolves only on the patched toolchain this
-family builds on, which is why the toolchain version is pinned rather than suggested
-(`docs/adr/fxts_common/0001`).
+Use Go 1.27.3 as pinned in each module. Its official distribution includes the
+standard-library `uuid` package: `go list uuid` should print `uuid`. No custom
+toolchain or third-party UUID replacement is needed.
 
 ## Modules and tags
 
@@ -163,6 +163,18 @@ tag in its `go.mod`, and a tag is never moved or reused: a tag is a release of w
 module was at that commit (`docs/adr/fxts_common/0001`). `go.work` and `go.work.sum` are
 untracked on purpose — they exist so a local build can see the library before a tag carries
 it, and nothing a service builds may depend on them.
+
+To test edits to the common module together with all three services before release,
+run this once from a checkout **without** a local workspace file:
+
+```sh
+go work init ./backend/fxts_common ./backend/fxts_trading ./backend/fxts_gateway ./backend/fxts_risk
+```
+
+Then run tests from each module as above. If a workspace already exists, add
+missing modules with `go work use` instead. `GOWORK=off` tests the published
+dependency pins; those builds pick up common fixes only after a new tag and
+service pin updates. See the [review results and upgrade boundary](docs/review/2026-12-07-correctness.md).
 
 ## What the root deliberately does not hold
 

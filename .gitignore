@@ -25,10 +25,8 @@ coverage.html
 *.log
 *.pid
 
-# Workspace resolution while the module-path migration is in progress. `go.work`
-# points the services at the local copy of `backend/fxts_common`, whose new path has
-# no tag yet; it is deliberately untracked so no service's build depends on it
-# (`docs/adr/fxts_common/0001`), and it is deleted once every service pins a tag.
+# Optional local workspace for testing unreleased common changes with the services.
+# Release builds use each service's published pin (docs/adr/fxts_common/0001).
 go.work
 go.work.sum
 

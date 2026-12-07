@@ -95,14 +95,12 @@ with a replication factor — three is what `docs/fxts_gateway/DEPLOY.md` asks f
 so persistence is the namespace's and the broker's setting. The Kafka promise is what the
 services' deploy docs point here for rather than restate.
 
-## The toolchain caveat
+## Toolchain
 
-Every file here imports the standard library's `uuid` package as a bare
-`import "uuid"`, which only resolves on the **patched** Go toolchain this family
-builds on (`go 1.27.3`). A stock `golang:1.27` image cannot compile any of these
-four modules, and neither can a toolchain that resolves `uuid` to an external
-module. `uuid.UUID` is the shared id type everywhere: no alias, no wrapper, and
-`pguuid` handles the Postgres side.
+The official Go 1.27.3 distribution includes the standard-library `uuid`
+package (`go list uuid`). `uuid.UUID` is the shared ID type everywhere; no
+custom toolchain, dependency alias or wrapper is needed. `pguuid` handles the
+Postgres side.
 
 ## The gate
 
@@ -153,8 +151,8 @@ something the published tag does not carry, so the number says nothing about whi
 service it was for. A service pins the newest tag at the time it migrates —
 three services on three different tags is normal, and none of them builds
 against a moving commit. The tags in this repository are path-scoped
-(`backend/fxts_common/v0.1.0`), and the three services require `v0.1.0`, which is the tag
-the proxy serves. The gitignored `go.work` stays: it is what makes an edit here visible to
+(`backend/fxts_common/v…`); each service's `go.mod` records its release pin.
+The gitignored `go.work` stays: it is what makes an edit here visible to
 all three services before it is tagged, and no service's build depends on it.
 
 A migration that changes observable behavior on a published API is recorded as

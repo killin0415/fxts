@@ -242,8 +242,8 @@ services:
       start_period: 10s
 
   # One-shot: the seeded admin has no trading account until someone publishes
-  # CREATE_ACCOUNT, and no endpoint does that. Idempotent — accountctl attaches an
-  # account and exits; re-running it adds another account rather than failing.
+  # CREATE_ACCOUNT, and no endpoint does that. Reuse this user's main binding:
+  # restart is a no-op if funded, or retries the same ID and seed if still pending.
   provision:
     image: fxts-local-gateway:local
     container_name: fxts-local-provision
@@ -257,6 +257,7 @@ services:
       <<: *gateway-env
     entrypoint: ["/usr/local/bin/accountctl"]
     command:
+      - "-ensure"
       - "-username"
       - "${ADMIN_USERNAME}"
       - "-alias"

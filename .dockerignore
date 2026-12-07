@@ -1,6 +1,6 @@
 # The build context for deploy/local's Dockerfiles is the repository root: a Go service's
 # build needs its own module and backend/fxts_common beside it, and the nginx image needs
-# frontend/dist. What is listed here is everything those builds must not see — a module
+# frontend source. What is listed here is everything those builds must not see — a module
 # that is not built, the frontend's node_modules, and every .env, since a secret has no
 # business being baked into an image (compose.yaml passes them at runtime instead).
 
@@ -10,6 +10,7 @@
 !**/.env.example
 
 frontend/node_modules
+frontend/dist
 backend/fxts_risk
 
 docs

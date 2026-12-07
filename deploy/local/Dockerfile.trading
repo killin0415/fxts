@@ -11,15 +11,14 @@
 # beside it — which is what go.work does on a laptop, and what no service's own build may
 # depend on (docs/adr/fxts_common/0001). The replace happens only inside this image.
 #
-# golang:1.27 is the toolchain this family needs: every file imports the standard
-# library's `uuid`, which only 1.27 has (docs/adr/fxts_common/0001).
+# The module pins Go 1.27.3, which includes the standard-library uuid package.
 #
 #   podman build -v "$(go env GOMODCACHE):/go/pkg/mod" \
 #     -f deploy/local/Dockerfile.trading -t fxts-local-trading:local .
-FROM docker.io/library/golang:1.27-alpine AS build
+FROM docker.io/library/golang:1.27.3-alpine AS build
 
 ENV CGO_ENABLED=0 \
-    GOFLAGS="-mod=mod -buildvcs=false"
+    GOFLAGS="-mod=readonly -buildvcs=false"
 
 WORKDIR /src/backend/fxts_common
 COPY backend/fxts_common ./
@@ -27,10 +26,9 @@ COPY backend/fxts_common ./
 WORKDIR /src/backend/fxts_trading
 COPY backend/fxts_trading ./
 
-# tradingd is the service. loadgen is built alongside it and started by nothing in
-# deploy/local/compose.yaml: it is the escape hatch README.md names for putting prices on
-# fx.quotes, and building it here means that command needs no host toolchain.
-RUN go build -o /out/tradingd ./cmd/tradingd \
+# The optional quotes profile runs loadgen from the same image.
+RUN go mod edit -replace github.com/kurotail/fxts/backend/fxts_common=../fxts_common \
+  && go build -o /out/tradingd ./cmd/tradingd \
   && go build -o /out/loadgen ./cmd/loadgen
 
 FROM docker.io/library/alpine:3.22

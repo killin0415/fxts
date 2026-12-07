@@ -1,21 +1,13 @@
-# nginx with the built frontend baked in, for the local test stack in deploy/local.
-#
-# frontend/dist is build output, untracked: `npm run build` in frontend/ produces it, and
-# that build has to carry VITE_GATEWAY_URL=/api/v1 so the browser asks the path this proxy
-# forwards (frontend/.env holds that value in a local checkout). Refresh the image after
-# rebuilding it:
-#
-#   podman compose up -d --build nginx
-#
-#   podman build -f deploy/local/Dockerfile.nginx -t fxts-local-nginx:local .
-FROM docker.io/library/node:26-alpine AS builder
+# The same-origin API prefix is a build-time setting. Never depend on a
+# developer's .env or dist: both are intentionally excluded from the context.
+FROM docker.io/library/node:22-alpine AS builder
 
 WORKDIR /app
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm ci
 
 COPY frontend/ ./
-RUN npm run build
+RUN VITE_DEMO_MODE=false VITE_GATEWAY_URL=/api/v1 npm run build
 
 FROM docker.io/library/nginx:alpine
 
