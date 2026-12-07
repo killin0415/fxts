@@ -2,15 +2,18 @@ package kafka
 
 import (
 	"context"
+	"errors"
 	"hash/fnv"
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"uuid"
 
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/kurotail/fxts/backend/fxts_common/broker"
 )
@@ -177,13 +180,114 @@ func TestConsumerLagStartsEmpty(t *testing.T) {
 
 func newTestConsumer(queue int) *Consumer {
 	return &Consumer{
-		opts:    ConsumerOptions{QueueSize: queue},
+		opts:    ConsumerOptions{QueueSize: queue, FromEarliest: true},
 		workers: make(map[tpKey]*partitionWorker),
 		lag:     make(map[tpKey]int64),
 	}
 }
 
 var traded = tpKey{topic: "fx.trades", partition: 3}
+
+// Feed the worker directly in tests of its delivery and commit lifecycle.
+func (w *partitionWorker) submit(job broker.Job, ctx context.Context) bool {
+	select {
+	case <-w.ctx.Done():
+		return false
+	default:
+	}
+	select {
+	case w.jobs <- job:
+		return true
+	case <-w.ctx.Done():
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// Trading may enqueue work and call Commit after its handler returns. Kafka
+// commits offset + 1 for the entire partition, including every earlier record.
+func TestDelayedJobCannotBeSkippedByALaterCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestConsumer(4)
+		defer c.stopAll()
+		ctx := context.Background()
+		var deferred func() error
+		var commits []int
+		handler := func(_ context.Context, j broker.Job) error {
+			if j.Msgs[0].Key == "delayed" {
+				deferred = j.Commit
+				return nil
+			}
+			return j.Commit()
+		}
+		job := func(id int, key string) broker.Job {
+			return broker.Job{Msgs: []broker.Message{{Key: key}}, Commit: func() error {
+				commits = append(commits, id)
+				return nil
+			}}
+		}
+		w := c.worker(traded, ctx, handler)
+		w.submit(job(20, "delayed"), ctx)
+		w.submit(job(21, "immediate"), ctx)
+		synctest.Wait()
+		require.Empty(t, commits, "offset 21 would also acknowledge unresolved offset 20")
+		other := c.worker(tpKey{"fx.trades", 4}, ctx, handler)
+		other.submit(job(90, "independent"), ctx)
+		synctest.Wait()
+		require.Equal(t, []int{90}, commits)
+		require.NoError(t, deferred())
+		synctest.Wait()
+		require.Equal(t, []int{90, 20, 21}, commits)
+	})
+}
+
+func TestFailedJobIsRedeliveredBeforeNextOffset(t *testing.T) {
+	for _, failCommit := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			c := newTestConsumer(4)
+			defer c.stopAll()
+			ctx := context.Background()
+			var deliveries []string
+			w := c.worker(traded, ctx, func(_ context.Context, j broker.Job) error {
+				deliveries = append(deliveries, j.Msgs[0].Key)
+				if len(deliveries) == 1 && !failCommit {
+					return errors.New("handler failed")
+				}
+				_ = j.Commit() // even a handler that only logs a commit failure
+				return nil
+			})
+			w.submit(broker.Job{Msgs: []broker.Message{{Key: "A"}}, Commit: func() error {
+				if len(deliveries) == 1 {
+					return errors.New("commit failed")
+				}
+				return nil
+			}}, ctx)
+			w.submit(broker.Job{Msgs: []broker.Message{{Key: "B"}}, Commit: func() error { return nil }}, ctx)
+			time.Sleep(time.Minute) // fake clock; advance through transport redelivery
+			synctest.Wait()
+			require.Equal(t, []string{"A", "A", "B"}, deliveries)
+		})
+	}
+}
+
+func TestRevocationInvalidatesDeferredCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newTestConsumer(2)
+		ctx := context.Background()
+		var deferred func() error
+		var commits int
+		w := c.worker(traded, ctx, func(_ context.Context, job broker.Job) error {
+			deferred = job.Commit
+			return nil
+		})
+		w.submit(broker.Job{Commit: func() error { commits++; return nil }}, ctx)
+		synctest.Wait()
+		c.revoke(ctx, nil, map[string][]int32{traded.topic: {traded.partition}})
+		require.Error(t, deferred(), "an old callback must not commit for the new owner")
+		require.Zero(t, commits)
+	})
+}
 
 // A revocation and a shutdown can both stop the same partition, on different
 // goroutines, in either order, and franz-go can hand the same revoked partition
@@ -293,7 +397,7 @@ func TestRevocationReportsLostTopicsEvenWithNoWorker(t *testing.T) {
 // partition whose worker is recreated after it was stopped.
 func TestWorkersRebalanceAndShutdownFromSeveralGoroutines(t *testing.T) {
 	c := newTestConsumer(8)
-	handler := func(context.Context, broker.Job) error { return nil }
+	handler := func(_ context.Context, job broker.Job) error { return job.Commit() }
 	ctx := context.Background()
 
 	var wg sync.WaitGroup
@@ -304,7 +408,7 @@ func TestWorkersRebalanceAndShutdownFromSeveralGoroutines(t *testing.T) {
 			for j := 0; j < 40; j++ {
 				key := tpKey{topic: "fx.trades", partition: int32(j % 4)}
 				w := c.worker(key, ctx, handler)
-				if !w.submit(broker.Job{Topic: key.topic, Partition: key.partition}, ctx) {
+				if !w.submit(broker.Job{Topic: key.topic, Partition: key.partition, Commit: func() error { return nil }}, ctx) {
 					return // stopped by a concurrent revoke, which is the point
 				}
 			}
@@ -329,3 +433,15 @@ func TestWorkersRebalanceAndShutdownFromSeveralGoroutines(t *testing.T) {
 }
 
 var _ broker.Handler = func(context.Context, broker.Job) error { return nil }
+
+func TestStartOffsetResponseWithTopicIDInsteadOfName(t *testing.T) {
+	// OffsetCommit v10+ replaces the topic name with its ID.
+	resp := &kmsg.OffsetCommitResponse{Version: 10, Topics: []kmsg.OffsetCommitResponseTopic{{
+		TopicID: [16]byte{1}, Partitions: []kmsg.OffsetCommitResponseTopicPartition{{Partition: 3}},
+	}}}
+	require.NoError(t, anchorResult(traded, resp, nil))
+	resp.Topics[0].Partitions[0].ErrorCode = 25 // UNKNOWN_MEMBER_ID
+	require.Error(t, anchorResult(traded, resp, nil), "no dispatch if the coordinator rejects the anchor")
+	resp.Topics[0].Partitions = nil
+	require.Error(t, anchorResult(traded, resp, nil), "a missing partition is not a receipt")
+}

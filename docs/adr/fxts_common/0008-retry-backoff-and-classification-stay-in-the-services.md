@@ -82,3 +82,18 @@ Nothing in this module retries business work, and nothing in it classifies error
   conservative direction for a reader that holds positions
   (`docs/adr/fxts_common/0004`); a service that wants the opposite reads `Retriable()` and says
   so locally.
+
+## Amendment: Kafka transport redelivery
+
+Leaving an individual Kafka offset uncommitted is not a negative
+acknowledgement: the next poll advances and a higher commit covers everything
+before it. Each partition worker therefore waits for the current poll's actual
+commit (which may be deferred by a batcher). On a handling or commit error it
+redelivers that same poll with a short delay; it does not classify the error
+or choose a business retry budget. Revocation cancels the assignment and
+invalidates old commit callbacks. Other partitions retain their own workers.
+When a worker queue fills, pause fetching only that partition until it has
+room. For a tail-starting group with no committed offset, store the first
+record's own offset before delivery, not the offset after it. A restart can
+then recover that first job without including historical records from before
+the group started.

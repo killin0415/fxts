@@ -10,7 +10,7 @@
 // never sent would lose the decision, not just the message.
 //
 // Adapters are chosen in a service's own main: nothing here decides which
-// transport a process uses, and nothing here retries. A failed publish is
+// transport a process uses, and a producer never retries business work. A failed publish is
 // reported, and the decision it carried is re-made by the service on its next
 // pass (docs/adr/fxts_common/0008).
 //

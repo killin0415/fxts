@@ -24,7 +24,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/kurotail/fxts/backend/fxts_common/broker"
 	"github.com/kurotail/fxts/backend/fxts_common/logger"
@@ -48,8 +50,8 @@ type ConsumerOptions struct {
 	FromEarliest bool
 	// MaxPoll caps records per poll, which bounds how much work one Job carries.
 	MaxPoll int
-	// QueueSize is how many Jobs may wait for a partition worker. Full means the
-	// poll loop stops, so lag grows rather than memory.
+	// QueueSize bounds this partition's queue. A full queue pauses fetching
+	// that partition, not polling the rest of the group.
 	QueueSize int
 	// OnRevoked runs after the workers for the lost partitions have stopped.
 	// This service uses it to reconcile immediately: its state comes from the
@@ -77,8 +79,7 @@ type Consumer struct {
 	lagMu sync.Mutex
 }
 
-// commitTimeout bounds an offset commit. It gets its own context, not the
-// poller's, so a shutdown signal cannot strand work that is already applied.
+// commitTimeout bounds a broker offset commit within its assignment lifetime.
 const commitTimeout = 5 * time.Second
 
 // tpKey identifies one partition of one topic.
@@ -89,75 +90,74 @@ type tpKey struct {
 
 // partitionWorker is one partition's queue and the goroutine that works it.
 //
-// Shutdown is a `quit` signal rather than closing `jobs`, for two reasons. Closing a
+// Shutdown cancels the assignment rather than closing jobs, for two reasons. Closing a
 // channel someone may still be sending to panics, and a rebalance can revoke a
 // partition while the poller is mid-send. And closing `jobs` lets the worker drain
 // everything it has buffered, which is exactly the duplicate work a revocation exists
 // to avoid: those offsets were never committed, and the partition's next owner reads
 // them. A quit signal finishes the job in flight and drops the rest.
 type partitionWorker struct {
-	jobs chan broker.Job
-	quit chan struct{}
-	done chan struct{}
-
-	// stopOnce because a revocation and a shutdown can both ask, on different
-	// goroutines, in either order.
-	stopOnce sync.Once
+	jobs   chan broker.Job
+	ctx    context.Context
+	stop   context.CancelFunc
+	done   chan struct{}
+	paused bool // guarded by Consumer.workersMu
 }
 
-// stop asks the worker to finish the job in flight and exit. Idempotent.
-func (w *partitionWorker) stop() { w.stopOnce.Do(func() { close(w.quit) }) }
-
-func (w *partitionWorker) run(ctx context.Context, handler broker.Handler) {
+func (w *partitionWorker) run(handler broker.Handler) {
 	defer close(w.done)
-	for {
-		// Asking to stop wins over a job that has not started, and that ordering has
-		// to be explicit: a select with both ready picks one at random, which would
-		// make "queued work is dropped" a coin flip. The job already being handled
-		// still finishes, because this check happens after it returns.
-		select {
-		case <-w.quit:
-			return
-		default:
-		}
+	for w.ctx.Err() == nil {
 		select {
 		case job := <-w.jobs:
-			// The poll context is the right one to hand down: when it is cancelled
-			// the service stops taking work and leaves the job unacked, which is
-			// what makes a shutdown a replay rather than a loss.
-			if err := handler(ctx, job); err != nil {
-				logger.L.Warn("handler failed, offsets left uncommitted",
+			for w.ctx.Err() == nil {
+				err := w.deliver(handler, job)
+				if err == nil || w.ctx.Err() != nil {
+					break
+				}
+				// A Kafka poll position has already advanced, unlike a Pulsar nack.
+				// Redeliver this poll, not the next one: committing the latter
+				// would also acknowledge the failure. Other partitions keep going.
+				logger.L.Warn("redelivering uncommitted partition job",
 					"topic", job.Topic, "partition", job.Partition, "err", err)
+				select {
+				case <-time.After(250 * time.Millisecond):
+				case <-w.ctx.Done():
+				}
 			}
-		case <-w.quit:
+		case <-w.ctx.Done():
 			return
 		}
 	}
 }
 
-// submit hands the worker a job, waiting if its queue is full — which is what makes
-// backpressure show up as consumer lag rather than as memory. It reports false when
-// the worker is stopping or the poll context ended, and the caller leaves the job
-// unacked in that case.
-//
-// The stopping check comes first rather than only being a case in the select below:
-// a queue with room makes the send ready, and a select with two ready cases picks one
-// at random, so "a revoked partition takes no more work" would be a coin flip. The
-// quit case is still here for the stop that arrives while this is blocked on a full
-// queue.
-func (w *partitionWorker) submit(job broker.Job, ctx context.Context) bool {
-	select {
-	case <-w.quit:
-		return false
-	default:
+// A handler may hand Commit to a batcher and return before the database commits.
+// Let it call the real synchronous commit, but do not release this partition for
+// its next poll until the callback actually finishes. Retire a late callback on
+// failure or revocation, including waiting for a commit that already started.
+func (w *partitionWorker) deliver(handler broker.Handler, job broker.Job) error {
+	commit := job.Commit
+	done := make(chan struct{})
+	var once sync.Once
+	var result error
+	job.Commit = func() error {
+		once.Do(func() {
+			result = w.ctx.Err()
+			if result == nil {
+				result = commit()
+			}
+			close(done)
+		})
+		return result
+	}
+	defer once.Do(func() { result = context.Canceled })
+	if err := handler(w.ctx, job); err != nil {
+		return err
 	}
 	select {
-	case w.jobs <- job:
-		return true
-	case <-w.quit:
-		return false
-	case <-ctx.Done():
-		return false
+	case <-done:
+		return result
+	case <-w.ctx.Done():
+		return w.ctx.Err()
 	}
 }
 
@@ -193,6 +193,10 @@ func NewConsumer(o ConsumerOptions) (*Consumer, error) {
 		// Committing is always the handler's decision, for the reason in the
 		// package comment.
 		kgo.DisableAutoCommit(),
+		// Resuming a partition does not interrupt a broker fetch already
+		// waiting on quiet peers. Bound the refill latency after backpressure.
+		kgo.FetchMaxWait(250*time.Millisecond),
+		kgo.BlockRebalanceOnPoll(),
 		kgo.RequestTimeoutOverhead(10*time.Second),
 		kgo.RetryBackoffFn(func(attempt int) time.Duration {
 			d := time.Duration(1<<uint(attempt)) * 50 * time.Millisecond
@@ -217,10 +221,12 @@ func (c *Consumer) Start(ctx context.Context, handler broker.Handler) error {
 	for {
 		fetches := c.client.PollRecords(ctx, c.opts.MaxPoll)
 		if ctx.Err() != nil {
+			c.client.AllowRebalance()
 			c.stopAll()
 			return ctx.Err()
 		}
 		if fetches.IsClientClosed() {
+			c.client.AllowRebalance()
 			c.stopAll()
 			return nil
 		}
@@ -228,34 +234,41 @@ func (c *Consumer) Start(ctx context.Context, handler broker.Handler) error {
 			logger.L.Warn("fetch error", "topic", topic, "partition", partition, "err", err)
 		})
 
+		// Submit at most once per partition before releasing the rebalance gate.
+		// The previous poll paused every full queue, so each returned partition
+		// has room. Workers can only increase that room while we're dispatching.
+		perPartition := make(map[tpKey][]*kgo.Record)
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
 			key := tpKey{topic: p.Topic, partition: p.Partition}
 			c.observeLag(key, p)
 			if len(p.Records) == 0 {
 				return
 			}
-			w := c.worker(key, ctx, handler)
-			job := broker.Job{
-				Topic:     p.Topic,
-				Partition: p.Partition,
-				Msgs:      messages(p.Records),
-				// Commit on a context of its own: a shutdown signal stops intake, it
-				// must not strand work that has already been applied. Kafka offsets
-				// are cumulative, so the last record of a poll covers everything
-				// before it.
-				Commit: func() error {
-					cctx, cancel := context.WithTimeout(context.Background(), commitTimeout)
-					defer cancel()
-					return c.client.CommitRecords(cctx, p.Records[len(p.Records)-1])
-				},
-			}
-			if !w.submit(job, ctx) {
-				// Revoked while we were polling, or shutting down. The offsets were
-				// never committed, so whoever owns this partition next reads these
-				// records again.
-				return
+			if prev := perPartition[key]; prev != nil {
+				perPartition[key] = append(prev, p.Records...)
+			} else {
+				perPartition[key] = p.Records[:len(p.Records):len(p.Records)]
 			}
 		})
+		for key, records := range perPartition {
+			w := c.worker(key, ctx, handler)
+			job := broker.Job{
+				Topic: key.topic, Partition: key.partition, Msgs: messages(records),
+				Commit: func() error {
+					cctx, cancel := context.WithTimeout(w.ctx, commitTimeout)
+					defer cancel()
+					return c.client.CommitRecords(cctx, records[len(records)-1])
+				},
+			}
+			c.workersMu.Lock()
+			w.jobs <- job
+			if len(w.jobs) == cap(w.jobs) {
+				c.client.PauseFetchPartitions(map[string][]int32{key.topic: {key.partition}})
+				w.paused = true
+			}
+			c.workersMu.Unlock()
+		}
+		c.client.AllowRebalance()
 	}
 }
 
@@ -289,23 +302,83 @@ func (c *Consumer) Lag() map[string]int64 {
 }
 
 // worker returns the partition's queue, creating its worker goroutine on first use.
-// A partition revoked since the last poll gets a worker of its own here, which is
-// harmless: submit below reports it as stopping the moment it is quit.
+// Start holds the poll's rebalance gate while selecting this worker.
 func (c *Consumer) worker(key tpKey, ctx context.Context, handler broker.Handler) *partitionWorker {
 	c.workersMu.Lock()
 	defer c.workersMu.Unlock()
 
 	w, ok := c.workers[key]
 	if !ok {
+		assignment, stop := context.WithCancel(ctx)
 		w = &partitionWorker{
 			jobs: make(chan broker.Job, c.opts.QueueSize),
-			quit: make(chan struct{}),
+			ctx:  assignment,
+			stop: stop,
 			done: make(chan struct{}),
 		}
 		c.workers[key] = w
-		go w.run(ctx, handler)
+		// Only this worker runs this closure, so an assignment establishes its
+		// first offset exactly once, before entering any application handler.
+		needsStart := !c.opts.FromEarliest
+		go w.run(func(ctx context.Context, job broker.Job) error {
+			c.workersMu.Lock()
+			if c.workers[key] == w && w.paused && len(w.jobs) < cap(w.jobs) {
+				c.resumeLocked(key, w)
+			}
+			c.workersMu.Unlock()
+			if needsStart {
+				if _, ok := c.client.CommittedOffsets()[key.topic][key.partition]; !ok {
+					first := job.Msgs[0].ID.(*kgo.Record)
+					if err := c.anchor(ctx, key, first); err != nil {
+						return err
+					}
+				}
+				needsStart = false
+			}
+			return handler(ctx, job)
+		})
 	}
 	return w
+}
+
+// anchor stores the first record's *own* offset. CommitRecords would store
+// offset+1, acknowledging work that has not run. Without a durable start, a
+// new group resetting to the tail would lose its uncommitted first delivery.
+func (c *Consumer) anchor(ctx context.Context, key tpKey, first *kgo.Record) error {
+	ctx, cancel := context.WithTimeout(ctx, commitTimeout)
+	defer cancel()
+	offsets := map[string]map[int32]kgo.EpochOffset{
+		key.topic: {key.partition: {Epoch: first.LeaderEpoch, Offset: first.Offset}},
+	}
+	var commitErr error
+	c.client.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, _ *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
+		commitErr = anchorResult(key, resp, err)
+	})
+	return commitErr
+}
+
+func anchorResult(key tpKey, resp *kmsg.OffsetCommitResponse, err error) error {
+	if err != nil {
+		return err
+	}
+	// The anchor request contains exactly one topic and partition. Starting
+	// at OffsetCommit v10 Kafka replies with its topic ID, not its name.
+	if len(resp.Topics) == 1 {
+		t := resp.Topics[0]
+		if (resp.Version >= 10 || t.Topic == key.topic) && len(t.Partitions) == 1 && t.Partitions[0].Partition == key.partition {
+			return kerr.ErrorForCode(t.Partitions[0].ErrorCode)
+		}
+	}
+	return fmt.Errorf("kafka: missing start-offset acknowledgement for %s[%d]", key.topic, key.partition)
+}
+
+// The client's pause survives revocation. Clear it before removing the old
+// owner, not from a stale worker after the next assignment has started.
+func (c *Consumer) resumeLocked(key tpKey, w *partitionWorker) {
+	if w.paused {
+		c.client.ResumeFetchPartitions(map[string][]int32{key.topic: {key.partition}})
+		w.paused = false
+	}
 }
 
 // revoke stops delivering to the lost partitions and lets their workers finish
@@ -320,6 +393,7 @@ func (c *Consumer) revoke(ctx context.Context, _ *kgo.Client, revoked map[string
 			c.workersMu.Lock()
 			w, ok := c.workers[key]
 			if ok {
+				c.resumeLocked(key, w)
 				delete(c.workers, key)
 			}
 			c.workersMu.Unlock()
@@ -360,6 +434,7 @@ func (c *Consumer) stopAll() {
 	workers := make([]*partitionWorker, 0, len(c.workers))
 	for key, w := range c.workers {
 		workers = append(workers, w)
+		c.resumeLocked(key, w)
 		delete(c.workers, key)
 	}
 	c.workersMu.Unlock()
