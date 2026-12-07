@@ -9,6 +9,12 @@ does. "Everything readiness would report here is a reason not to start" is true,
 leaves a deployment unable to tell a risk process that has finished connecting from one that
 has been restarting for four minutes.
 
+> **2026-12-07 amendment — [trade replay fence](../../review/risk-replay-fence.md).**
+> The startup gate is unchanged. At runtime the process stays up on a database
+> failure, but it no longer advances affected accounts from trade payloads alone.
+> A failed scoped read holds their decisions and leaves the trade job unacknowledged;
+> unrelated accounts continue on quotes.
+
 ## Context
 
 A risk engine that is up but blind is worse than one that is down: an operator sees a

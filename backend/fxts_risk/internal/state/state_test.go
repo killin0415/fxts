@@ -147,20 +147,6 @@ func TestReplaceDropsAnOrphanOrder(t *testing.T) {
 	require.Empty(t, v.ForSymbols([]string{"EURUSD"}), "the index carries no account that cannot be decided")
 }
 
-// At-least-once delivery means the same command_id arrives more than once, and
-// applying a close's delta twice would move an account nobody asked to move. A
-// redelivery stamped later still wins, which is the last-wins rule on fx.trades.
-func TestAppliedDeduplicatesAndLastWins(t *testing.T) {
-	v := New()
-	cmd := uuid.NewV7()
-
-	require.True(t, v.Applied(cmd, 1_000))
-	require.False(t, v.Applied(cmd, 1_000), "the same event again is not new information")
-	require.False(t, v.Applied(cmd, 900), "an older copy of the same command loses")
-	require.True(t, v.Applied(cmd, 1_100), "a later stamp for the same command wins")
-	require.False(t, v.Applied(cmd, 1_050))
-}
-
 // An account learned from a place has positions and no balance. It is watched from
 // the moment it holds something, and stays Unknown until a balance arrives:
 // deciding a stop-out against an assumed zero would close a freshly provisioned
@@ -380,4 +366,55 @@ func TestAccountsAreSortedByID(t *testing.T) {
 	require.Len(t, got, 2)
 	require.Equal(t, acct1, got[0].ID, "ascending by account_id")
 	require.Equal(t, acct2, got[1].ID)
+}
+
+func TestScopedRowsReplaceOnlyRequestedAccountsAndClaims(t *testing.T) {
+	v := New()
+	gone, untouched, created := uuid.NewV7(), acct2, uuid.NewV7()
+	oldOrder, otherOrder, orphan := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	full := repo.Snapshot{
+		Accounts: []repo.AccountRow{{AccountID: acct1}, {AccountID: untouched}, {AccountID: gone}},
+		Orders: []repo.OrderRow{
+			position(acct1, orderA, "GBPUSD", wire.SideBuy, 1, money("1"), money("10")),
+			position(acct1, orderB, "EURUSD", wire.SideBuy, 1, money("1"), money("20")),
+			position(gone, oldOrder, "USDJPY", wire.SideBuy, 1, money("1"), money("30")),
+			position(untouched, otherOrder, "EURUSD", wire.SideBuy, 1, money("1"), money("40")),
+		},
+	}
+	v.Replace(full)
+	stable := v.Claim(acct1, orderA, time.Now())
+	stable.Attempts = 2
+	for _, o := range []uuid.UUID{orderB, orphan} {
+		v.Claim(acct1, o, time.Now())
+	}
+	v.Claim(gone, oldOrder, time.Now())
+	otherClaim := v.Claim(untouched, otherOrder, time.Now())
+	otherBook := v.AccountOrNil(untouched)
+	snap := repo.Snapshot{
+		Accounts: []repo.AccountRow{{AccountID: acct1, Balance: money("100"), Quota: money("82")}, {AccountID: created, Balance: money("10"), Quota: money("10")}, {AccountID: untouched, Balance: money("999")}},
+		Orders:   []repo.OrderRow{position(acct1, orderA, "AUDUSD", wire.SideBuy, 1, money("1"), money("20"))},
+	}
+	drift := v.ReplaceAccounts(snap, []uuid.UUID{acct1, gone, acct1, created})
+	require.Len(t, drift, 1)
+	require.Equal(t, acct1, drift[0].Account)
+	require.Equal(t, "80", drift[0].Expected.String())
+	require.Equal(t, "100", v.AccountOrNil(acct1).Balance.String())
+	require.NotNil(t, v.AccountOrNil(created))
+	require.Nil(t, v.AccountOrNil(gone))
+	require.Same(t, otherBook, v.AccountOrNil(untouched))
+	require.Len(t, v.AccountOrNil(acct1).Positions, 1)
+	require.ElementsMatch(t, []*Account{v.AccountOrNil(acct1)}, v.ForSymbols([]string{"AUDUSD"}))
+	require.ElementsMatch(t, []*Account{otherBook}, v.ForSymbols([]string{"EURUSD"}))
+	require.Empty(t, v.ForSymbols([]string{"GBPUSD", "USDJPY"}))
+	p, ok := v.PendingFor(orderA)
+	require.True(t, ok)
+	require.Same(t, stable, p)
+	require.Equal(t, 2, p.Attempts)
+	p, ok = v.PendingFor(otherOrder)
+	require.True(t, ok)
+	require.Same(t, otherClaim, p)
+	require.Equal(t, 2, v.PendingCount())
+	v.ReplaceAccounts(repo.Snapshot{}, nil)
+	require.Equal(t, 3, v.Count())
+	require.Equal(t, 2, v.PendingCount())
 }

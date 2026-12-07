@@ -26,6 +26,7 @@ import (
 	"github.com/kurotail/fxts/backend/fxts_common/quote"
 	"github.com/kurotail/fxts/backend/fxts_common/wire"
 
+	"fxts_risk/internal/metrics"
 	"fxts_risk/internal/repo"
 	"fxts_risk/internal/state"
 )
@@ -58,6 +59,7 @@ type Config struct {
 // test supplies something cheaper.
 type Snapshotter interface {
 	Snapshot(ctx context.Context) (repo.Snapshot, error)
+	SnapshotAccounts(ctx context.Context, ids []uuid.UUID) (repo.Snapshot, error)
 }
 
 // Engine is the decision loop.
@@ -72,10 +74,18 @@ type Engine struct {
 	// "expired" mean without waiting for real time to pass.
 	now func() time.Time
 
-	quoteReqs chan *request
-	tradeReqs chan *request
-	snapshots chan snapshotResult
-	trigger   chan struct{}
+	quoteReqs  chan *request
+	tradeReqs  chan *request
+	snapshots  chan snapshotResult
+	tradeReads chan tradeReadResult
+	trigger    chan struct{}
+
+	// Owner-only: accounts changed after a full reconcile was requested,
+	// and accounts we must not price until a post-notification read succeeds.
+	readTouched   map[uuid.UUID]bool
+	readAgain     bool
+	held          map[uuid.UUID]bool
+	readingTrades bool
 
 	// byCommand maps a command_id this process published to the order it asked to
 	// close. Trading echoes command_id in every event it answers, which is how a
@@ -143,20 +153,24 @@ type Stats struct {
 
 func New(cfg Config, view *state.View, cache *quote.Cache, prod broker.Producer, db Snapshotter) *Engine {
 	e := &Engine{
-		cfg:       cfg,
-		view:      view,
-		cache:     cache,
-		prod:      prod,
-		db:        db,
-		now:       time.Now,
-		quoteReqs: make(chan *request, cfg.QuoteQueueMax),
-		tradeReqs: make(chan *request, cfg.TradeQueueMax),
-		snapshots: make(chan snapshotResult, 1),
-		trigger:   make(chan struct{}, 1),
-		byCommand: make(map[uuid.UUID]uuid.UUID),
-		logged:    make(map[uuid.UUID]wire.Money),
+		cfg:        cfg,
+		view:       view,
+		cache:      cache,
+		prod:       prod,
+		db:         db,
+		now:        time.Now,
+		quoteReqs:  make(chan *request, cfg.QuoteQueueMax),
+		tradeReqs:  make(chan *request, cfg.TradeQueueMax),
+		snapshots:  make(chan snapshotResult, 1),
+		tradeReads: make(chan tradeReadResult, 1),
+		trigger:    make(chan struct{}, 1),
+		held:       make(map[uuid.UUID]bool),
+		byCommand:  make(map[uuid.UUID]uuid.UUID),
+		logged:     make(map[uuid.UUID]wire.Money),
 	}
-	e.stats.Store(&Stats{})
+	e.stats.Store(&Stats{Accounts: view.Count()})
+	metrics.AccountsCached.Set(float64(view.Count()))
+	metrics.ClosePending.Set(float64(view.PendingCount()))
 	return e
 }
 
@@ -168,11 +182,10 @@ func (e *Engine) Now() time.Time { return e.now() }
 // QuoteMaxAge and a pending close past ClosePendingTTL.
 func (e *Engine) SetClock(f func() time.Time) { e.now = f }
 
-// View exposes the account view for the metrics ticker and startup logging. The
-// loop is still the only writer.
+// View returns the owner-only view. Do not read it concurrently with Run.
 func (e *Engine) View() *state.View { return e.view }
 
-// Cache exposes the quote cache for the same reason.
+// Cache exposes the copy-on-write quote cache.
 func (e *Engine) Cache() *quote.Cache { return e.cache }
 
 // QuoteQueueDepth is how many quote batches are waiting for a pass.
@@ -213,10 +226,15 @@ func (e *Engine) QuoteHandler(ctx context.Context, job broker.Job) error {
 			// arriving now carries nothing the queued ones do not, and the
 			// newest price wins anyway.
 			e.dropped.Add(1)
-			return nil
+			return errDropped
 		}
 	}
-	return <-req.done
+	select {
+	case err := <-req.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // evictOldestQuote drops the oldest buffered batch and tells its handler it was
@@ -255,7 +273,6 @@ func (e *Engine) TradeHandler(ctx context.Context, job broker.Job) error {
 type snapshotResult struct {
 	snap repo.Snapshot
 	err  error
-	at   time.Time
 }
 
 // Run owns the view and decides until ctx is cancelled. It returns when the loop
@@ -265,19 +282,31 @@ func (e *Engine) Run(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
+		trades := e.tradeReqs
+		if e.readingTrades {
+			trades = nil // bounded broker queue; other inputs keep running
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
 			e.TriggerReconcile()
 		case <-e.trigger:
-			e.requestSnapshot()
+			e.requestSnapshot(ctx)
 		case req := <-e.quoteReqs:
-			e.pass(ctx, e.collectQuotes(req), nil)
-		case req := <-e.tradeReqs:
-			e.pass(ctx, nil, []*request{req})
+			e.quotePass(ctx, e.collectQuotes(req))
+		case req := <-trades:
+			jobs := []*request{req}
+			// Only take what was already buffered: a hot stream cannot starve
+			// the read or grow an unbounded coalesced group.
+			for n := len(trades); n > 0; n-- {
+				jobs = append(jobs, <-trades)
+			}
+			e.startTrades(ctx, jobs)
+		case res := <-e.tradeReads:
+			e.finishTrades(ctx, res)
 		case res := <-e.snapshots:
-			e.applySnapshot(res)
+			e.applySnapshot(ctx, res)
 		}
 	}
 }
@@ -301,16 +330,20 @@ func (e *Engine) collectQuotes(first *request) []*request {
 // loop: a read that blocks is a loop that stops deciding, and the database being
 // slow is not a reason to stop watching prices.
 //
-// A reconcile already in flight is not stacked: the channel holds one result, and
-// the newest one is the one worth installing.
-func (e *Engine) requestSnapshot() {
+// A reconcile already in flight is not stacked: subsequent requests coalesce into one follow-up.
+func (e *Engine) requestSnapshot(parent context.Context) {
+	if e.readTouched != nil || e.readingTrades {
+		e.readAgain = true
+		return
+	}
+	e.readTouched = make(map[uuid.UUID]bool)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), repo.ReadTimeout+5*time.Second)
+		ctx, cancel := context.WithTimeout(parent, repo.ReadTimeout+5*time.Second)
 		defer cancel()
 		snap, err := e.db.Snapshot(ctx)
 		select {
-		case e.snapshots <- snapshotResult{snap: snap, err: err, at: e.now()}:
-		case <-ctx.Done():
+		case e.snapshots <- snapshotResult{snap: snap, err: err}:
+		case <-parent.Done():
 		}
 	}()
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kurotail/fxts/backend/fxts_common/pguuid"
@@ -126,7 +127,7 @@ type Snapshot struct {
 	Orders   []OrderRow
 }
 
-// Snapshot reads the book in two round trips, with no pagination and no
+// Snapshot reads both views, with no pagination and no
 // per-account queries.
 //
 // A partial snapshot would mean a risk view that is briefly incomplete, and an
@@ -143,13 +144,55 @@ type Snapshot struct {
 // state of the book rather than a fault in the read. Deciding what an empty book
 // means belongs to the process that owns the decision, not here (docs/adr/fxts_risk/0011).
 func (d *DB) Snapshot(ctx context.Context) (Snapshot, error) {
+	return d.readSnapshot(ctx, nil)
+}
+
+// SnapshotAccounts reads only the requested accounts and their OPEN positions.
+// An empty request never touches the database. The predicates are against the
+// account key of both views, not a filter applied to a fetched global book.
+func (d *DB) SnapshotAccounts(ctx context.Context, ids []uuid.UUID) (Snapshot, error) {
+	if len(ids) == 0 {
+		return Snapshot{}, nil
+	}
+	return d.readSnapshot(ctx, ids)
+}
+
+func (d *DB) readSnapshot(ctx context.Context, ids []uuid.UUID) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, ReadTimeout)
 	defer cancel()
 
 	var snap Snapshot
 
-	accounts, err := d.pool.Query(ctx, `
-		SELECT account_id, balance, quota, status FROM gateway_accounts`)
+	// Both statements must describe the same committed book. A plain read-only
+	// transaction would still get a new snapshot for each SELECT.
+	tx, err := d.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("repo: begin snapshot: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// A standby can grant SELECT and return a perfectly consistent book that
+	// predates an already-published commit. Check inside this read transaction
+	// so pool rotation or failover cannot silently change the source.
+	var recovery bool
+	if err := tx.QueryRow(ctx, "SELECT pg_catalog.pg_is_in_recovery()").Scan(&recovery); err != nil {
+		return Snapshot{}, fmt.Errorf("repo: verify trading primary: %w", err)
+	}
+	if recovery {
+		return Snapshot{}, fmt.Errorf("repo: risk snapshots require the trading primary, not a standby")
+	}
+
+	accountSQL := "SELECT account_id, balance, quota, status FROM gateway_accounts"
+	orderSQL := `SELECT order_id, account_id, symbol, side, amount, order_quote, margin
+		FROM gateway_orders WHERE status = 'OPEN'`
+	var args []any
+	if ids != nil {
+		const filter = "account_id = ANY($1::uuid[])"
+		accountSQL += " WHERE " + filter
+		orderSQL += " AND " + filter
+		args = []any{pguuid.ToSlice(ids)}
+	}
+	accounts, err := tx.Query(ctx, accountSQL, args...)
 	if err != nil {
 		return snap, fmt.Errorf("repo: read accounts: %w", err)
 	}
@@ -183,10 +226,7 @@ func (d *DB) Snapshot(ctx context.Context) (Snapshot, error) {
 		return snap, fmt.Errorf("repo: read accounts: %w", err)
 	}
 
-	orders, err := d.pool.Query(ctx, `
-		SELECT order_id, account_id, symbol, side, amount, order_quote, margin
-		FROM gateway_orders
-		WHERE status = 'OPEN'`)
+	orders, err := tx.Query(ctx, orderSQL, args...)
 	if err != nil {
 		return snap, fmt.Errorf("repo: read orders: %w", err)
 	}
@@ -224,6 +264,9 @@ func (d *DB) Snapshot(ctx context.Context) (Snapshot, error) {
 		return snap, fmt.Errorf("repo: read orders: %w", err)
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return Snapshot{}, fmt.Errorf("repo: finish snapshot: %w", err)
+	}
 	return snap, nil
 }
 

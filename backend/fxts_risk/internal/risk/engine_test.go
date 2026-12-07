@@ -62,6 +62,28 @@ func (f *fakeDB) Snapshot(_ context.Context) (repo.Snapshot, error) {
 	return f.snap, nil
 }
 
+func (f *fakeDB) SnapshotAccounts(_ context.Context, ids []uuid.UUID) (repo.Snapshot, error) {
+	if f.err != nil {
+		return repo.Snapshot{}, f.err
+	}
+	want := make(map[uuid.UUID]bool)
+	for _, id := range ids {
+		want[id] = true
+	}
+	var snap repo.Snapshot
+	for _, row := range f.snap.Accounts {
+		if want[row.AccountID] {
+			snap.Accounts = append(snap.Accounts, row)
+		}
+	}
+	for _, row := range f.snap.Orders {
+		if want[row.AccountID] {
+			snap.Orders = append(snap.Orders, row)
+		}
+	}
+	return snap, nil
+}
+
 // clock is a controllable now. One clock serves the engine, the quote cache and the
 // pending TTL, so advancing it moves all three together the way real time does.
 type clock struct{ t time.Time }
@@ -116,7 +138,7 @@ func (h *harness) quotePass(msgs ...broker.Message) (committed bool, handlerErr 
 		Commit:    func() error { h.commits++; return nil },
 	}
 	req := &request{job: job, done: make(chan error, 1)}
-	h.engine.pass(context.Background(), []*request{req}, nil)
+	h.engine.quotePass(context.Background(), []*request{req})
 	return h.commits > 0, <-req.done
 }
 
@@ -131,7 +153,10 @@ func (h *harness) tradePass(msgs ...broker.Message) (committed bool, handlerErr 
 		Commit:    func() error { h.commits++; return nil },
 	}
 	req := &request{job: job, done: make(chan error, 1)}
-	h.engine.pass(context.Background(), nil, []*request{req})
+	h.engine.startTrades(h.t.Context(), []*request{req})
+	if h.engine.readingTrades {
+		h.engine.finishTrades(h.t.Context(), <-h.engine.tradeReads)
+	}
 	return h.commits > before, <-req.done
 }
 
@@ -482,8 +507,7 @@ func TestAttemptsExhaustedThenAFreshCloseID(t *testing.T) {
 		"a fresh close_id, so trading evaluates the position again rather than replaying the old refusal")
 }
 
-// An OK close event is the answer to our own close: the position leaves the view and
-// the balance moves by the delta the event carried.
+// An OK close is published after the position and balance change commit.
 func TestCloseEventCreditsTheBalanceAndClearsTheClaim(t *testing.T) {
 	h := newHarness(t, breachedSnapshot(acctA, order1))
 	h.view.Replace(h.db.snap)
@@ -492,6 +516,9 @@ func TestCloseEventCreditsTheBalanceAndClearsTheClaim(t *testing.T) {
 	require.NoError(t, err)
 	first := h.closes()[0]
 
+	h.db.snap.Orders = nil
+	h.db.snap.Accounts[0].Balance = wire.FromInt(1050)
+	h.db.snap.Accounts[0].Quota = wire.FromInt(1050)
 	_, err = h.tradePass(h.okClose(first.CommandID, acctA.String(), order1.String(), "EURUSD", "50.0000000000"))
 	require.NoError(t, err)
 
@@ -499,7 +526,7 @@ func TestCloseEventCreditsTheBalanceAndClearsTheClaim(t *testing.T) {
 	require.True(t, ok)
 	require.Empty(t, a.Positions)
 	require.Equal(t, "1050.0000000000", a.Balance.StringFixed(10),
-		"balance_change is a delta, so it is added rather than assigned")
+		"the committed balance is installed along with the order set")
 	require.Zero(t, h.view.PendingCount())
 
 	// Nothing left to decide, so nothing is published again.
@@ -532,6 +559,8 @@ func TestDuplicateEventIsAppliedOnce(t *testing.T) {
 		)),
 	}
 
+	h.db.snap.Accounts[0].Balance = wire.FromInt(250)
+	h.db.snap.Accounts[0].Quota = wire.FromInt(250)
 	_, err := h.tradePass(update)
 	require.NoError(t, err)
 	_, err = h.tradePass(update)
@@ -541,9 +570,9 @@ func TestDuplicateEventIsAppliedOnce(t *testing.T) {
 	require.Equal(t, "250.0000000000", a.Balance.StringFixed(10))
 }
 
-// A position that arrives on fx.trades is watched immediately, and an account whose
-// Balance has not been told to this process stays Unknown rather than zero.
-func TestPlaceOrderEventAddsAPositionWithoutABalance(t *testing.T) {
+// A retained open cannot resurrect an absent account or position. When a new
+// position really exists, its actual balance is read together with it.
+func TestPlaceOrderEventRequiresCommittedPositionAndBalance(t *testing.T) {
 	h := newHarness(t, repo.Snapshot{
 		Accounts: []repo.AccountRow{{
 			AccountID: acctA, Balance: decimal.RequireFromString("1000"),
@@ -566,15 +595,19 @@ func TestPlaceOrderEventAddsAPositionWithoutABalance(t *testing.T) {
 	_, err := h.tradePass(place)
 	require.NoError(t, err)
 
-	a, ok := h.view.Account(acctB)
-	require.True(t, ok, "an account that holds something is watched from the moment it holds it")
-	require.False(t, a.Known, "absence of a balance is not a balance of zero")
-	require.Len(t, a.Positions, 1)
+	require.Nil(t, h.view.AccountOrNil(acctB), "stale opening after deletion cannot resurrect the row")
 
 	_, err = h.quotePass(h.quote("EURUSD", "0.5000", "0.4999"))
 	require.NoError(t, err)
-	require.Empty(t, h.closes(), "an Unknown account is never closed")
-	require.Equal(t, 1, h.engine.Stats().Unknown)
+	require.Empty(t, h.closes())
+	b := breachedSnapshot(acctB, order1)
+	h.db.snap.Accounts = append(h.db.snap.Accounts, b.Accounts...)
+	h.db.snap.Orders = append(h.db.snap.Orders, b.Orders...)
+	_, err = h.tradePass(place)
+	require.NoError(t, err)
+	require.Equal(t, "1000", h.view.AccountOrNil(acctB).Balance.String())
+	require.Len(t, h.view.AccountOrNil(acctB).Positions, 1)
+	require.Len(t, h.closes(), 1, "a real new position can be decided on the held price")
 }
 
 // A reconcile replaces the view with what the database says and re-decides the whole
@@ -604,9 +637,9 @@ func TestReconcileReplacesTheViewAndReDecidesEverything(t *testing.T) {
 	require.Equal(t, 2, h.view.Count())
 
 	h.db.snap = breachedSnapshot(acctA, order1)
-	h.engine.requestSnapshot()
+	h.engine.requestSnapshot(t.Context())
 	res := <-h.engine.snapshots
-	h.engine.applySnapshot(res)
+	h.engine.applySnapshot(t.Context(), res)
 
 	require.Equal(t, 1, h.view.Count(), "a row the database no longer has leaves the view")
 	require.Equal(t, 1, h.engine.Stats().Below)
@@ -624,9 +657,9 @@ func TestFailedReconcileKeepsTheView(t *testing.T) {
 	h.view.Replace(h.db.snap)
 	h.db.err = errors.New("database is down")
 
-	h.engine.requestSnapshot()
+	h.engine.requestSnapshot(t.Context())
 	res := <-h.engine.snapshots
-	h.engine.applySnapshot(res)
+	h.engine.applySnapshot(t.Context(), res)
 
 	require.Equal(t, 1, h.view.Count())
 	a, ok := h.view.Account(acctA)
@@ -653,10 +686,10 @@ func TestEmptyBookReconcileEmptiesTheView(t *testing.T) {
 	require.Len(t, h.closes(), 1, "the breach decides before the reconcile arrives")
 
 	h.db.snap = repo.Snapshot{}
-	h.engine.requestSnapshot()
+	h.engine.requestSnapshot(t.Context())
 	res := <-h.engine.snapshots
 	require.NoError(t, res.err, "no rows is a successful read, not a failed one")
-	h.engine.applySnapshot(res)
+	h.engine.applySnapshot(t.Context(), res)
 
 	require.Equal(t, 0, h.view.Count(), "a book with no accounts in it leaves nothing held")
 	require.Equal(t, 0, h.engine.Stats().Accounts)
@@ -846,7 +879,7 @@ func TestReconcileTriggersCoalesce(t *testing.T) {
 	h.engine.TriggerReconcile()
 	require.Equal(t, 1, len(h.engine.trigger), "a second trigger while one is pending adds nothing")
 
-	h.engine.requestSnapshot()
+	h.engine.requestSnapshot(t.Context())
 	res := <-h.engine.snapshots
 	require.NoError(h.t, res.err)
 	require.Equal(t, 1, h.db.calls)

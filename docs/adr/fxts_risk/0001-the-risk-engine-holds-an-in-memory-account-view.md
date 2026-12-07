@@ -2,6 +2,14 @@
 
 Status: accepted
 
+> **2026-12-07 amendment — [trade replay fence](../../review/risk-replay-fence.md).**
+> Keep the in-memory decider and no reads on quote ticks. The decision below originally
+> maintained that book from event payloads. Risk now treats each valid trade success
+> as a request to read the affected accounts and open orders together from trading's
+> primary, and retains periodic full reconciles. Trading checks whether an order can
+> close, not whether the account still breaches the risk threshold: it cannot undo
+> a false stop-out caused by replaying an old balance.
+
 ## Context
 
 `fxts_trading` deleted its in-memory account cache (`docs/adr/fxts_trading/0005`,

@@ -10,7 +10,7 @@ redefines.
 ```
                  fx.quotes ──► quote consumer ─┐
                                                │  quoteReqs (bounded, drop-oldest)
-   trading's Postgres ─► repo.Snapshot ────────┤  snapshots
+   trading's primary ──► read workers ─────────┤  scoped / full results
    (read-only role)                            │
                                                │  tradeReqs (bounded, blocks)
                  fx.trades ──► trade consumer ─┘
@@ -26,29 +26,31 @@ possibility of a decision made against a half-applied batch. A wrong `FORCE_CLOS
 cannot be un-said, so the model that removes the possibility is worth more than the
 throughput a lock would buy.
 
-One pass is:
+**A quote tick** updates the cache and evaluates the accounts indexed under the
+affected symbols, except accounts on hold for a trade refresh. The owner plans
+closes for breached accounts, respecting existing claims, and publishes at most
+one burst. It acknowledges the job after any required publish succeeds.
+Quotes never cause a database read.
 
-1. **Parse** what arrived. A malformed quote batch or event is refused with a WARN and
-   dropped, which is what trading does with the same message.
-2. **Apply** it: prices into the cache, events into the view. Applying before deciding
-   means deciding against the newest prices rather than superseded ones.
-3. **Decide** only the accounts that could have moved — the ones holding a symbol the
-   batch named, plus the ones an event touched, found through a symbol→accounts index
-   rather than a scan of the book.
-4. **Plan** the closes for accounts at or below the level, skipping anything already
-   claimed inside its window.
-5. **Publish** at most one burst. A publish failure leaves the batch unanswered —
-   Kafka's offsets stay uncommitted, Pulsar nacks the message — so the broker
-   redelivers the same records and the same decision is made again from the same state.
-6. **Answer** every request that fed the pass, committing or acknowledging only now.
+**A valid trade success** names an account to refresh. Trading commits before it
+publishes, but an event describes its command, not the current account. A withdrawal
+receipt delivered after a later deposit still reports the balance after the
+withdrawal. Applying it to a startup snapshot could liquidate an account that is
+already funded. Neither an event timestamp nor a new command ID orders the book.
 
-A reconcile replaces the view wholesale and then re-decides every account, which is
-what catches an event this process never saw and a position that opened while the
-consumer was rebalancing. A consumer losing what it was receiving — Kafka's partitions
-being revoked, Pulsar's `Receive` failing against a broker the client is reconnecting
-to — triggers one immediately for the same reason: this service's state comes from the
-snapshot plus events, not from partition ownership, so losing a partition must not lose
-the accounts that came through it.
+The owner groups trade jobs and sends distinct affected IDs to a worker. The
+worker reads their account rows and all their open orders from trading's **primary**
+in one read-only, repeatable-read transaction. The owner installs that state,
+evaluates it with current prices, and acknowledges the jobs only after the read
+and any required close publish succeed. A duplicate wakes another read; it does
+not add a position, reapply PnL, or restore an old balance. A refusal of this
+engine's own close is different: its code updates the in-memory claim as
+described under [The close plan](#the-close-plan).
+
+**A full reconcile** reads the same two views at startup, periodically and on
+loss of a consumer assignment. It repairs missed notifications, including a
+best-effort status that trading never published. Partition ownership does not
+determine which accounts the risk engine watches.
 
 ## Money
 
@@ -73,23 +75,29 @@ Positions are summed in `order_id` order so a logged Equity is reproducible by h
 
 ## The view
 
-`internal/state` holds what the last snapshot plus the events since it say: balances,
-open positions, close claims, and a symbol→accounts index. Two states are
-distinguished on purpose:
+The view holds balances, open positions, a symbol-to-accounts index, and pending
+close claims. A scoped read replaces the affected accounts' balances **and**
+positions together. A missing account or open order cannot be re-created by an
+old notification that names it. A soft-deleted trading row retains its `DELETED`
+status; an old placement cannot put its closed order back. A claim survives a
+refresh while its order is still open.
 
-- **Unknown** — an account this process has never read a balance for, learned from a
-  `PLACE_ORDER` event before any account row reached it. It is watched the moment it
-  holds something, and stays undecided until a balance arrives. Assuming zero would
-  close a freshly provisioned account on its first tick.
-- **Unpriced** — an account holding a symbol with no fresh price. Not exempt, not
-  safe: undecided, and re-decided as soon as a price for that symbol arrives.
+A valid trade success puts the affected account on hold: quotes still enter the
+cache, but cannot trigger a close for that account before its authoritative
+refresh. Unrelated accounts continue to take prices. The owner groups queued
+work and runs at most one scoped read and one full reconcile at once. When reads
+overlap, it protects affected accounts from an older result instead of choosing
+whichever query finishes last. No event timestamp, command ID or broker offset
+is used as a database revision. A position without a fresh quote is **Unpriced**;
+a hold for a database read is a different reason to withhold a decision.
 
-`Replace` is the reconcile's whole job: install the rows the database has, remove the
-rows it no longer has, and keep a close claim only when its order is still open. The
-database has no column for what this engine is waiting on, so clearing claims on every
-reconcile would re-ask for a close that is already in flight. Positions whose account
-is not in the snapshot are dropped rather than carried as Unknown, because nothing can
-be decided from them.
+The cost is a transaction per group of trade notifications, in addition to full
+reconciles, not a query per market tick. A lagging replica can return a state
+from *before* the published command. Full and scoped reads check
+`pg_catalog.pg_is_in_recovery()` inside their transaction and reject a standby.
+For the
+existing wire contract and the optional revision-based alternative, see
+[the replay-fence design](../review/risk-replay-fence.md).
 
 `quota = balance − Σ margin` is checked on every reconcile and reported as drift, never
 used. Margin Level is Equity over Used Margin and quota is in neither, so a wrong quota
@@ -121,7 +129,7 @@ a usable price is:
 
 The quote queue is bounded and drops the oldest entry when full, because a superseded
 price is worthless and the quote path must never block. The event queue is bounded too
-but blocks, because a dropped event is a balance that never moved: it is 256, a constant
+but blocks rather than silently losing a refresh request: it is 256, a constant
 rather than a knob, and the transport's own bound is set to the same number so the
 pressure lands on the broker — as Kafka poll backpressure, as Pulsar receiver-queue flow
 control — rather than in memory. Backpressure there shows up as consumer lag, which is
@@ -165,19 +173,16 @@ every close refused while nothing else on this dashboard looks broken.
 
 ## Reliability
 
-- **At-least-once, absorbed by ids.** Nothing is acknowledged before the publish is:
-  Kafka's offsets commit, Pulsar's message is acked, both only after the burst is
-  out. A crash replays records; replaying an event changes nothing because
-  `command_id` is deduplicated last-wins, and a re-sent `FORCE_CLOSE` carries the
-  `close_id` trading deduplicates on.
-- **A failed database read keeps the view.** That is not caution: a Postgres outage
-  must not stop the price feed from deciding accounts this process already knows about,
-  and the retry keeps asking. The gap is bounded by `SYNC_INTERVAL`, because the next
-  reconcile replaces everything. A snapshot read that *fails at startup* is fatal,
-  though — a service that started with no view would decide nothing while its
-  `/metrics` looked fine. A read that succeeds and returns no rows is not that: an
-  empty book replaces the view with nothing, warns once at startup, and decides
-  nothing until an account exists (`docs/adr/fxts_risk/0011`).
+- **A failed scoped read does not acknowledge the trade job.** Keep the named
+  accounts on hold; do not use their last-known balance to liquidate them.
+  Other accounts continue on quotes. Redelivery retries the read, and a failed
+  required publish also leaves the job unacknowledged. The pending claim reuses
+  its `close_id` so trading can recognize the same close even if the publisher
+  did not receive confirmation of its first attempt.
+- **A failed full reconcile leaves the book intact.** The next periodic reconcile
+  retries; there is no bound on staleness during a prolonged database outage.
+  A failed initial read is fatal, but a successful read with no accounts is a
+  valid empty book ([ADR-0011](../adr/fxts_risk/0011-a-book-with-no-accounts-in-it-is-a-state-of-the-book-not-a-failed-read.md)).
 - **Startup is a gate** (`docs/adr/fxts_risk/0005`): broker reachable, three topics existing,
   database answering, grants present, first snapshot read. On Pulsar the topics are
   asked of the admin API rather than found by subscribing, because a subscribe or a send
@@ -207,7 +212,7 @@ second while it still counted quotes. The quotes are counters on `/metrics`, whe
 can be alerted on.
 
 `evaluated` is not compared either, and that is the subtler half. A quote pass evaluates
-only the accounts its symbols could have moved; a reconcile evaluates the whole book.
+only eligible accounts its symbols could have moved; a full reconcile evaluates the eligible book.
 Those two numbers alternate between two values with nothing decided differently, so
 comparing them would write two summaries an interval about a book that had not moved.
 
@@ -221,8 +226,8 @@ operator came to read.
 
 Seventeen names, all `fxts_risk_`, on the family's one registry
 (`docs/adr/fxts_common/0007`). A pass writes the gauges about itself; a 5s timer refreshes
-the ones no pass knows — cache size and age, queue depth, pending closes, the size of the
-view, consumer lag — so a quiet feed still shows up rather than reading as a stopped process.
+cache size and age, queue depth, and consumer lag. The owner reports pending closes
+and the size of the view; the metrics ticker does not read the book.
 
 | Metric | What it answers |
 | ------ | ------------- |
@@ -240,7 +245,7 @@ view, consumer lag — so a quiet feed still shows up rather than reading as a s
 | `fxts_risk_close_clock_faults_total` | the subset of those that mean a clock disagrees |
 | `fxts_risk_close_attempts_exhausted_total` | claims that used their attempts and will be re-decided under a fresh `close_id` |
 | `fxts_risk_state_drift_total` | accounts whose quota did not match balance minus used margin at a reconcile |
-| `fxts_risk_sync_failures_total` | reconcile reads that failed, leaving the view held from the last one — a book with no accounts in it is a read that succeeded, so it does not move this |
+| `fxts_risk_sync_failures_total` | failed synchronizations or close publishes; a successful empty read is not a failure |
 | `fxts_risk_decode_failures_total` | messages the contract refused, skipped rather than applied |
 | `fxts_risk_evaluate_duration_seconds` | one pass, including the publish it produces |
 
@@ -305,7 +310,8 @@ counter (`docs/adr/fxts_risk/0010`).
   topic's `/partitions`, because `/metadata` answers 404 for a topic that exists, and the
   stats of each `…-partition-N`, because a partitioned topic answers 404 at its own name.
 - **Nothing is written.** Trading writes its own database. Every effect here is a
-  command on `fx.orders`, which is what makes trading's re-decision the real check
+  command on `fx.orders`. Trading enforces the close-once and order guards; it does not
+  re-evaluate the risk engine's Margin Level
   (`docs/adr/fxts_risk/0001`).
 - **No topic is created, by anything in this process.** `fx.orders`, `fx.quotes` and
   `fx.trades` exist before it starts, and neither client can be told to decline a
@@ -317,16 +323,14 @@ counter (`docs/adr/fxts_risk/0010`).
   (`docs/adr/fxts_common/0003`, `docs/adr/fxts_risk/0009`). What that rules out is a typo in
   `TOPIC_*` becoming a one-partition topic nobody publishes to; learning a new topic name
   means creating it in trading's stack and restarting.
-- **The snapshot is two queries, no pagination.** The book is bounded by what trading
-  holds, `orders_account_status` makes the open-only read cheap, and a partial snapshot
-  would mean a risk view that is briefly incomplete — the torn state a wrong
-  `FORCE_CLOSE` is decided from.
-- **The trade group starts at the committed offset, the quote group at the start.**
-  Prices are absolute and last-wins makes a replay harmless; replaying close deltas
-  would credit the same balance twice against a snapshot that already contains them.
-  On Pulsar those are the subscription's `Latest` and `Earliest` initial positions for
-  the same reason, and a cursor that survives the broker restarting is why a
-  `non-persistent://` topic is refused rather than mapped (`docs/adr/fxts_common/0002`).
+- **Each snapshot uses one transaction.** Startup and periodic repair read the
+  whole book; a trade-triggered read filters both queries to the same account IDs.
+  Reading all open orders for those IDs avoids decisions from half a transaction.
+- **Existing cursors resume; initial positions differ.** The quote consumer
+  starts from the beginning to warm its cache. A new trade subscription starts
+  at the end because the initial snapshot already supplies the book. Replayed
+  trade successes cause redundant reads, not duplicate credits. Persistent
+  topics still matter for delivery and timely refreshes.
 - **Both transports are tested against the broker they talk to.** The adapter's unit tests
   drive it against a fake — a fake admin API for Pulsar, a fake consumer for both — and
   they live with the adapter in `fxts_common/broker`, because that is the code making
@@ -367,8 +371,8 @@ counter (`docs/adr/fxts_risk/0010`).
 - **No user, owner, or owner-facing anything.** `account_id` is the only identity here.
   The `user_id` a `FORCE_CLOSE` carries is the contract's named no-owner id,
   `wire.UserUnknown`, and `user_id` on an incoming event is a field this service never
-  reads: an event that arrives with an owner is applied for its `account_id` effects the
-  same as one that arrives without (`docs/adr/fxts_risk/0002`).
+  reads: a valid success triggers the same account refresh whether or not it names
+  an owner (`docs/adr/fxts_risk/0002`).
 - **No dead-letter producer.** Trading owns `<topic>.dlq` for the topics it consumes. A
   second writer would make an entry's author ambiguous, and this service cannot repair a
   message it cannot parse any better than trading can.

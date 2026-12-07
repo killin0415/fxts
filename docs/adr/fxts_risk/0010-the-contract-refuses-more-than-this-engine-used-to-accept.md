@@ -2,6 +2,11 @@
 
 Status: accepted.
 
+> **2026-12-07 amendment — [trade replay fence](../../review/risk-replay-fence.md).**
+> The parser rules below still apply. The original “Risk does” descriptions of
+> applying an accepted balance or PnL directly are historical: a valid success
+> now wakes a read, and only the resulting database rows refresh the book.
+
 ## Context
 
 This service's decoders were written to be as permissive as trading's were at the time

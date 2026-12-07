@@ -166,17 +166,10 @@ func (e Event) PlaceOrderData() (PlaceOrderData, error) {
 
 // CloseData reads the data block of an OK CLOSE_ORDER or FORCE_CLOSE event.
 //
-// balance_change is what a reader applies: an absolute post-state would let a
-// replay credit the same balance twice against a snapshot that already contains it.
-// balance_after and quota_after are absent on a replay, when the executor read the
-// close row rather than the account row, so they are pointers — absent means
-// absent, not zero.
-//
-// balance_change carries its sign, so it is not checked for being positive: a close
-// that lost money moves the balance down, and a reader that refused the negative
-// would drop the only record of that loss. A close that names no order, no close or
-// no symbol, or reports a quote of zero, is refused: the reader removes a position by
-// symbol, and one of these missing means it cannot tell which position ended.
+// balance_change is the signed realized PnL for this close, not a change to
+// apply blindly to a snapshot. balance_after and quota_after are absent when
+// a replay is answered from the close row alone; absent is different from zero.
+// Risk reads the current account and open orders after a valid notification.
 func (e Event) CloseData() (CloseData, error) {
 	var d CloseData
 	if err := json.Unmarshal(e.Data, &d); err != nil {
@@ -192,12 +185,9 @@ func (e Event) CloseData() (CloseData, error) {
 }
 
 // AccountData reads the data block of CREATE_ACCOUNT, UPDATE_BALANCE or
-// DELETE_ACCOUNT, whose post-state is always the one row the executor just wrote.
-// That absolute value is what a reader stores, so a replay is harmless.
-//
-// A balance or quota of zero is a real value here — a deleted account reports zeroes,
-// and an account whose margin is fully held has no quota left — so only the account id
-// is required: without it there is no row for the reader to store the post-state under.
+// DELETE_ACCOUNT. A balance movement replay reports the receipt's original
+// absolute post-state, which may no longer be the current account state.
+// Zero balance and zero quota are valid; an account ID is required.
 func (e Event) AccountData() (AccountData, error) {
 	var d AccountData
 	if err := json.Unmarshal(e.Data, &d); err != nil {

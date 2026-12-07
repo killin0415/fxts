@@ -40,11 +40,11 @@ be (`docs/adr/fxts_risk/0010`).
   so no race can make an account appear and disappear between pricing and planning.
   Postgres cannot arbitrate here because this service writes nothing and trading has no
   opinion about Margin Level (`docs/adr/fxts_risk/0001`).
-- **The view is an advisory view, not the decision.** Margin Level is computed here, and
-  the close trading executes re-checks its own quota guard — so a close planned from a
-  view a fraction behind is refused and retried rather than overdrafting anything. The
-  decision this service owns is the `close_id` it reuses across retries; the balance is
-  settled once, in trading's transaction (`docs/adr/fxts_risk/0002`, `docs/adr/fxts_risk/0003`).
+- **Trading owns the book; risk decides when to close.** A valid success on
+  `fx.trades` wakes a read of the affected accounts, not an update from the event
+  payload. Trading checks order state when it executes a close; it does **not**
+  recompute Margin Level. Replaying a withdrawal must not roll risk's balance
+  back to the value before a later deposit.
 - **An unknown is not a zero.** No fresh price for a symbol the account holds, or a
   balance never read, leaves the account `Undecided` and publishes nothing: a missing
   price would price a liquidation at zero and close a healthy account, and a balance
@@ -53,22 +53,20 @@ be (`docs/adr/fxts_risk/0010`).
 
 ## The shape of a decision
 
-```
-fx.quotes ─┐                            ┌─→ fx.orders: FORCE_CLOSE (source RISK_ENGINE)
-fx.trades ─┤ worker goroutines          │       └─→ one claim per close, reused close_id
-           │  └─ decode, then hand off  │           with a fresh command_id per attempt
-           ▼                            │
-      quote queue ─┐                    │
-      trade queue ─┤ the loop's goroutine
-                   └─ apply batch ─ decide ─ publish ─ commit
+| Input | What the owner does |
+| --- | --- |
+| Quote batch | Update the cache and evaluate eligible accounts holding the affected symbols. No SQL runs on a quote tick. |
+| Successful trade notification | Hold the named account, group affected IDs, and ask a worker to read their balances and open orders together. Install the result and evaluate with current prices. |
+| Refusal of this engine's close | Update the pending claim according to the refusal code and retry policy. |
+| Full reconcile | Refresh the book at startup and periodically. An overlapping full read cannot overwrite a newer scoped refresh. |
 
-reconcile ── a worker reads the two views ─ the loop installs the snapshot ─ decides again
-```
-
-One pass per tick: apply every quote that arrived, recompute Margin Level for the
-accounts the batch could have moved, publish at most one burst, commit only after the
-burst is confirmed. A price is never acknowledged before the decision it caused has been
-published.
+Trading commits before publishing a success. Reading its primary in one
+read-only, repeatable-read transaction therefore returns the committed change
+or a newer state, even when the notification predates this process. The engine
+acknowledges the trade job only after the refresh and any required close publish
+succeed. A database outage holds decisions for the affected accounts; unrelated
+accounts continue on quotes. Full reconciles repair updates whose best-effort
+notification never arrived. See [the replay-fence design](../../docs/review/risk-replay-fence.md).
 
 ## What it says out loud
 
@@ -91,9 +89,9 @@ on rather than guessed at from a status code.
 
 There is no compose file here. This service's database and topics are `fxts_trading`'s:
 run that stack, create the read-only role with trading's
-`backend/fxts_trading/scripts/readonly-role.sql`, and give
-this process the URL of the role it should use — `TRADING_DATABASE_URL`. Nothing is
-inferred from a name that happens to match.
+`backend/fxts_trading/scripts/readonly-role.sql`, and set `TRADING_DATABASE_URL` to that role on **trading's primary**. A lagging read
+replica can return a state older than a notification. Each snapshot transaction
+checks for recovery and refuses a PostgreSQL standby, even with both SELECT grants.
 
 ```bash
 cp .env.example .env                  # .env is git-ignored
@@ -164,13 +162,13 @@ memory for free alongside them.
 | Situation                                   | Response                                       |
 | ------------------------------------------- | ---------------------------------------------- |
 | Event with no `account_id`                  | skipped in silence: trading omits it when it could not read the payload at all, and the zero UUID would name an account that exists |
-| Event whose `command_id` is already applied | skipped — last-wins per `command_id`, so a redelivery moves a balance once |
-| Status event with `user_id` set             | ignored: this service reads no owner field, so an owner-bearing event is applied for its `account_id` effects like any other |
-| A close event for a position the view does not hold | a no-op — nothing changes, and the next reconcile installs what the database really has |
+| Valid success, including a duplicate or a close no longer in the view | refresh the account from the primary; do not infer current positions or balance from the payload |
+| Status event with `user_id` set | ignore the owner field; a valid success still refreshes the named account |
+| Scoped account read fails | keep affected accounts on hold and leave the trade job unacknowledged; unrelated accounts continue on quotes |
 | Quota that does not match balance minus used margin | WARN capped at twenty accounts and `fxts_risk_state_drift_total`: reported, never repaired — the invariant is trading's to hold |
 | A refusal of a close this service published | classified by code: retriable keeps the claim, permanent drops the position, clock faults counted loudly |
 | Refusal with a code that cannot answer a risk close (`VALIDATION`, `UNKNOWN_COMMAND`, or none at all) | ERROR, the claim held for one `CLOSE_PENDING_TTL` and marked exhausted, so the next decision asks with a fresh `close_id` instead of the same one forever |
-| Close publish failure                       | the claims keep their attempt counts — nothing was sent, so nothing was tried — and the offsets stay uncommitted, so the same records decide the same thing again and ask for the same `close_id` with a fresh `command_id` |
+| Close publish failure                       | the job stays unacknowledged. On retry, re-evaluate current state and reuse the pending `close_id` if the close is still needed |
 | Quote batch the contract refuses            | logged and counted, skipped: trading owns the dead-letter topics, and a second service writing to them would make it ambiguous who wrote the entry |
 | Reconcile read failure                      | keeps the previous view, retries every `SYNC_INTERVAL` |
 | View exceeds `QUOTE_QUEUE_MAX`              | drops the oldest quote job and counts it — deciding against the newest prices is safer than deciding against the oldest |
@@ -205,10 +203,10 @@ rather than zero, one `Job` per message acknowledged only by `Commit` — is in
 
 The integration tests cover what only real infrastructure answers: that a `FORCE_CLOSE`
 survives a broker with its key and header intact, that a group resumes from committed
-offsets rather than replaying close deltas, that the `fxts_risk` role can read the two
+offsets rather than starting again from the beginning, that the `fxts_risk` role can read the two
 views and nothing else, and — in `internal/risk` — the whole loop: an open position read
 from the view, a close published the way the engine publishes it, trading's answer on
-`fx.trades`, and the book afterwards agreeing with the event. They share one way to ask
+`fx.trades`, and the refreshed book afterwards agreeing with trading. They share one way to ask
 "may I run?" and one set of defaults — `fxts_common/itest` — so the test that needs the
 same stack as trading does not re-decide where it is (`docs/adr/fxts_risk/0007`). That last test
 really closes a position, so it only runs when `INTEGRATION=1` says so, and it follows

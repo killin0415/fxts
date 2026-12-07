@@ -2,6 +2,11 @@
 
 Status: accepted
 
+> **2026-12-07 amendment — [trade replay fence](../../review/risk-replay-fence.md).**
+> The single-instance decision stands. Full snapshots cover every account; a
+> shared trade group splits *refresh notifications*, not ownership of account
+> rows. Independent processes would still have independent close claims.
+
 ## Context
 
 `fx.trades` is partitioned across the members of a consumer group, so two instances in

@@ -159,7 +159,9 @@ refused there.
 Priced against the freshest live quote: a BUY opens at the **ask**, a SELL at the
 **bid** (`wire.PlaceOrderPayload.OpenPrice`). Margin is `price × amount /
 wire.Leverage`, leverage fixed at 10 (`wire.PlaceOrderPayload.Margin`). That margin
-is taken from **quota** and balance is untouched — margin is collateral, not a fee.
+is rounded per order to the ledger's ten decimals before it is taken from
+**quota**; balance is untouched. A duplicate within the command's age window
+reports the original fill even if the quote is no longer available.
 
 `wire.MaxAmount` exists because margin is `price × amount / 10`: without a bound,
 only `numeric(38,10)` catches an oversized one, and that rejection rolls back a
@@ -224,7 +226,14 @@ quota, so an account whose only position was this order ends up with nothing loc
 
 A signed delta, applied to both balance and quota. A negative delta may take both
 negative: an operator can withdraw more than the account holds, and the executor
-neither clamps nor margin-calls. The account must be `ACTIVE`.
+neither clamps nor margin-calls. The account must be `ACTIVE` for a new movement.
+
+`command_id` is the idempotency key for this delta. Trading commits a receipt
+with the balance change. Redelivery of the same command echoes its original
+`balance_after` and `quota_after`, even when a later movement or deletion changed
+the account. Reusing the ID with different account, user, source, envelope
+timestamp or delta is `VALIDATION`; two distinct IDs with the same delta are
+two legitimate movements. The normal envelope age guard still applies.
 
 ### `DELETE_ACCOUNT` — topic `fx.accounts`
 
@@ -386,8 +395,13 @@ rather than zero.
 
 `delta` appears only on `UPDATE_BALANCE`; `duplicate` only when it is true, meaning
 this was a replay of a create that already succeeded. `balance_after` and
-`quota_after` are absolute values, so a replay stores the same numbers again and
-changes nothing.
+`quota_after` describe the reported command outcome. In particular, a replayed
+balance movement returns the original receipt, not today's balance.
+
+A success is not a ledger revision. Its emission timestamp can be new even
+when its effects are already included in a snapshot. Risk uses valid successes
+to refresh the named accounts from trading's primary; it neither adds the
+reported PnL to its book nor assigns an old absolute balance to it.
 
 Each shape has a parser on the reader's side — `Event.PlaceOrderData`,
 `Event.CloseData`, `Event.AccountData` — and each refuses what a reader would
@@ -400,7 +414,7 @@ that loss.
 
 | Status | Meaning | What a consumer should do |
 |---|---|---|
-| `OK` | Committed. A row exists. | Apply it. A replay gives the identical numbers. |
+| `OK` | The command committed. | Report the outcome. To decide from current account state, read the trading views. |
 | `REJECTED` | Refused by a rule. Replaying cannot make it succeed. | Surface `error_code` to the end user. |
 | `FAILED` | Infrastructure failure, after retries. | Retry the command with the **same** ids. |
 

@@ -4,11 +4,13 @@ package repo
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kurotail/fxts/backend/fxts_common/env"
 	"github.com/kurotail/fxts/backend/fxts_common/itest"
@@ -38,6 +40,26 @@ func testDatabaseURL(t *testing.T) string {
 	t.Helper()
 	itest.Require(t)
 	return env.String("TEST_DATABASE_URL", defaultTestDatabaseURL)
+}
+
+// Optional real hot standby: it may have all the expected rows and SELECT
+// grants and still be behind the commit that produced an incoming trade.
+func TestRecoveryServerIsNotAnAuthoritativeBook(t *testing.T) {
+	itest.Require(t)
+	url := os.Getenv("TEST_RISK_STANDBY_URL")
+	if url == "" {
+		t.Skip("set TEST_RISK_STANDBY_URL to a disposable PostgreSQL hot standby")
+	}
+	db, err := Open(t.Context(), url, 1)
+	require.NoError(t, err)
+	defer db.Close()
+	var recovery bool
+	require.NoError(t, db.pool.QueryRow(t.Context(), "SELECT pg_catalog.pg_is_in_recovery()").Scan(&recovery))
+	require.True(t, recovery, "the fixture must actually be a standby")
+	_, err = db.Snapshot(t.Context())
+	require.ErrorContains(t, err, "primary")
+	_, err = db.SnapshotAccounts(t.Context(), []uuid.UUID{uuid.New()})
+	require.ErrorContains(t, err, "primary")
 }
 
 // defaultTestOwnerURL is trading's own role. The read role cannot build the state one
@@ -261,7 +283,120 @@ func TestOnlyOneDatabaseIsReached(t *testing.T) {
 
 	cfg := db.pool.Config()
 	require.NotNil(t, cfg.ConnConfig, "one pool, built from one URL: a second pool would be a second database")
-	require.Contains(t, cfg.ConnConfig.Database, "fxts_trading",
-		"the database this service reads is trading's, not the gateway's")
+	want, err := pgxpool.ParseConfig(testDatabaseURL(t))
+	require.NoError(t, err)
+	require.Equal(t, want.ConnConfig.Database, cfg.ConnConfig.Database,
+		"the only selected database is the configured trading database")
 	require.Equal(t, int32(2), cfg.MaxConns, "the pool ceiling is the one the caller asked for")
+}
+
+// betweenReads commits the writer's change immediately before the order query;
+// both the old and new book are coherent, but mixing them is not.
+type betweenReads struct{ beforeOrders func(context.Context) }
+
+func (b betweenReads) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "FROM gateway_orders") {
+		b.beforeOrders(ctx)
+	}
+	return ctx
+}
+func (betweenReads) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestSnapshotCannotMixSidesOfACommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	owner, err := pgxpool.New(ctx, testOwnerURL(t))
+	require.NoError(t, err)
+	defer owner.Close()
+	schema := "risk_snapshot_" + strings.ReplaceAll(uuid.NewV7().String(), "-", "")
+	_, err = owner.Exec(ctx, "CREATE SCHEMA "+schema)
+	require.NoError(t, err)
+	defer func() {
+		_, err := owner.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+		require.NoError(t, err)
+	}()
+	for _, sql := range []string{
+		"CREATE TABLE " + schema + ".book (is_open boolean)",
+		"INSERT INTO " + schema + ".book VALUES (true)",
+		"CREATE VIEW " + schema + ".gateway_accounts AS SELECT '019e0000-0000-7000-8000-00000000000a'::uuid account_id, (CASE WHEN is_open THEN 100 ELSE 200 END)::numeric balance, 0::numeric quota, 'ACTIVE'::text status FROM " + schema + ".book",
+		"CREATE VIEW " + schema + ".gateway_orders AS SELECT '019e0000-0000-7000-8000-000000000001'::uuid order_id, '019e0000-0000-7000-8000-00000000000a'::uuid account_id, 'EURUSD'::text symbol, 'BUY'::text side, 100::bigint amount, 1::numeric order_quote, 100::numeric margin, 'OPEN'::text status FROM " + schema + ".book WHERE is_open",
+		"GRANT USAGE ON SCHEMA " + schema + " TO fxts_risk",
+		"GRANT SELECT ON ALL TABLES IN SCHEMA " + schema + " TO fxts_risk",
+	} {
+		_, err = owner.Exec(ctx, sql)
+		require.NoError(t, err)
+	}
+	cfg, err := pgxpool.ParseConfig(testDatabaseURL(t))
+	require.NoError(t, err)
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	committed := false
+	cfg.ConnConfig.Tracer = betweenReads{func(ctx context.Context) {
+		_, err := owner.Exec(ctx, "UPDATE "+schema+".book SET is_open=false")
+		require.NoError(t, err)
+		committed = true
+	}}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+	snap, err := (&DB{pool: pool}).Snapshot(ctx)
+	require.NoError(t, err)
+	require.True(t, committed)
+	require.Len(t, snap.Accounts, 1)
+	require.Equal(t, "100", snap.Accounts[0].Balance.String())
+	require.Len(t, snap.Orders, 1, "an account read before the close must still include the pre-close position")
+}
+
+func TestScopedSnapshotFiltersBothViewsAtTheSameInstant(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	owner, err := pgxpool.New(ctx, testOwnerURL(t))
+	require.NoError(t, err)
+	defer owner.Close()
+	schema := "risk_scope_" + strings.ReplaceAll(uuid.NewV7().String(), "-", "")
+	_, err = owner.Exec(ctx, "CREATE SCHEMA "+schema)
+	require.NoError(t, err)
+	defer func() {
+		_, err := owner.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+		require.NoError(t, err)
+	}()
+	a, b := uuid.NewV7(), uuid.NewV7()
+	o1, o2 := uuid.NewV7(), uuid.NewV7()
+	for _, q := range []string{
+		"CREATE TABLE " + schema + ".book (account_id uuid PRIMARY KEY, order_id uuid NOT NULL, balance numeric NOT NULL, open boolean NOT NULL)",
+		"CREATE VIEW " + schema + ".gateway_accounts AS SELECT account_id,balance,balance-10 AS quota,'ACTIVE' AS status FROM " + schema + ".book",
+		"CREATE VIEW " + schema + ".gateway_orders AS SELECT order_id,account_id,'EURUSD' AS symbol,'BUY' AS side,100::bigint AS amount,1::numeric AS order_quote,10::numeric AS margin, CASE WHEN open THEN 'OPEN' ELSE 'CLOSED' END AS status FROM " + schema + ".book",
+		"GRANT USAGE ON SCHEMA " + schema + " TO fxts_risk",
+		"GRANT SELECT ON " + schema + ".gateway_accounts," + schema + ".gateway_orders TO fxts_risk",
+	} {
+		_, err := owner.Exec(ctx, q)
+		require.NoError(t, err)
+	}
+	_, err = owner.Exec(ctx, "INSERT INTO "+schema+".book VALUES ($1,$2,100,true),($3,$4,900,true)", a.String(), o1.String(), b.String(), o2.String())
+	require.NoError(t, err)
+	cfg, err := pgxpool.ParseConfig(testDatabaseURL(t))
+	require.NoError(t, err)
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	changed := false
+	cfg.ConnConfig.Tracer = betweenReads{func(ctx context.Context) {
+		_, err := owner.Exec(ctx, "UPDATE "+schema+".book SET open=false,balance=200 WHERE account_id=$1", a.String())
+		require.NoError(t, err)
+		changed = true
+	}}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer pool.Close()
+	db := &DB{pool: pool}
+	snap, err := db.SnapshotAccounts(ctx, []uuid.UUID{a, a, uuid.NewV7()})
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Len(t, snap.Accounts, 1)
+	require.Equal(t, a, snap.Accounts[0].AccountID)
+	require.Equal(t, "100", snap.Accounts[0].Balance.String())
+	require.Len(t, snap.Orders, 1, "scoped orders must exclude B but still see A before its concurrent close")
+	require.Equal(t, o1, snap.Orders[0].OrderID)
+	snap, err = db.SnapshotAccounts(ctx, []uuid.UUID{a, b})
+	require.NoError(t, err)
+	require.Len(t, snap.Accounts, 2)
+	require.Len(t, snap.Orders, 1)
+	require.Equal(t, o2, snap.Orders[0].OrderID)
 }

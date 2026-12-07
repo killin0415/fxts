@@ -262,6 +262,7 @@ func (e *Engine) refusal(evn wire.Event, accountID uuid.UUID) {
 		code == wire.CodeAccountNotFound || code == wire.CodeAccountDeleted:
 		// Trading is right about this order and we are not. Keeping it would mean
 		// deciding a stop-out against a position that is already gone.
+		e.protectAccount(accountID)
 		e.view.DropPosition(accountID, orderID)
 		logger.L.Warn("close refused permanently, position dropped from the view",
 			"code", string(code), "account_id", accountID, "order_id", orderID,

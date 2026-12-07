@@ -88,7 +88,7 @@ func TestQuoteTicksAloneWriteNothing(t *testing.T) {
 
 	// A pass that received nothing at all says so by name rather than by silence.
 	h.clock.advance(60 * time.Second)
-	h.engine.pass(t.Context(), nil, nil)
+	h.engine.quotePass(t.Context(), nil)
 	lines = summaries(buf)
 	require.Len(t, lines, 3)
 	require.Contains(t, lines[2], `reason="nothing moved"`)

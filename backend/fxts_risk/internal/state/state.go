@@ -6,9 +6,9 @@
 // only writer, which is what keeps a decision from being made against a half
 // applied batch. See docs/adr/fxts_risk/0001.
 //
-// State arrives from three places and they are not equal. The snapshot from
-// trading's database is truth. Events from fx.trades move it between reconciles.
-// A pending close marker is neither — it is this process's own note that it asked
+// Full and account-scoped snapshots read balances and positions from trading's
+// database. Trade notifications request a refresh rather than supplying a second
+// source of balances. A pending close marker is different — it is this process's own note that it asked
 // for a close, and it survives a reconcile because the database does not know
 // what the engine is waiting for.
 package state
@@ -38,18 +38,13 @@ type Position struct {
 
 // Account is one account's money state plus what it holds.
 //
-// Known says whether the Balance here is a number this process was actually
-// told. An account learned from a PLACE_ORDER event has positions and no Balance,
-// and deciding a Stop-out against an assumed zero would close a freshly
-// provisioned account on its first price. Absence of a number is not a number of
-// zero — see GLOSSARY.md's Unknown account.
+// Known distinguishes an actual balance, including zero, from an incomplete
+// in-memory account. Both scoped and full authoritative reads supply a balance.
 type Account struct {
 	ID      uuid.UUID
 	Known   bool
 	Balance wire.Money
-	// Quota is what the database said at the last reconcile, or nil between
-	// event-learned updates. It never decides anything — Margin Level is
-	// Equity over Used Margin — it is what the invariant check compares against.
+	// Quota is the read-side invariant check, never a stop-out input.
 	Quota     wire.Money
 	Status    string
 	Positions map[uuid.UUID]Position
@@ -82,15 +77,12 @@ type View struct {
 	// batch is work that changes nothing for everyone else.
 	bySymbol map[string]map[uuid.UUID]bool
 
-	// applied is every fx.trades command_id this process has acted on, with the
-	// timestamp that won. At-least-once delivery means the same event arrives
-	// more than once, and applying a close's balance delta twice would move an
-	// account that nobody asked to move.
-	applied map[uuid.UUID]int64
-
 	// pending is this process's note that a close has been asked for: keyed by
 	// order_id, because one order can only ever be closed once.
 	pending map[uuid.UUID]*Pending
+	// A scoped refresh can retire all vanished claims without traversing the
+	// rest of the book, including a claim whose position is already absent.
+	claimsByAccount map[uuid.UUID]map[uuid.UUID]bool
 }
 
 // Pending is the engine's claim on one position.
@@ -122,10 +114,10 @@ type Pending struct {
 
 func New() *View {
 	return &View{
-		accounts: make(map[uuid.UUID]*Account),
-		bySymbol: make(map[string]map[uuid.UUID]bool),
-		applied:  make(map[uuid.UUID]int64),
-		pending:  make(map[uuid.UUID]*Pending),
+		accounts:        make(map[uuid.UUID]*Account),
+		bySymbol:        make(map[string]map[uuid.UUID]bool),
+		pending:         make(map[uuid.UUID]*Pending),
+		claimsByAccount: make(map[uuid.UUID]map[uuid.UUID]bool),
 	}
 }
 
@@ -136,10 +128,7 @@ func (v *View) Account(id uuid.UUID) (*Account, bool) {
 	return a, ok
 }
 
-// AccountOrNil is Account for callers that only need the pointer to note as
-// touched. An event for an account this process has never heard of still exists in
-// the view — ApplyEvents creates it — so nil here means the id vanished between
-// applying and looking it up.
+// AccountOrNil returns the current account, or nil when it is not in the book.
 func (v *View) AccountOrNil(id uuid.UUID) *Account { return v.accounts[id] }
 
 // Accounts is every account, sorted by id. Sorted so a tick's log and metrics
@@ -186,6 +175,10 @@ func (v *View) Claim(accountID, orderID uuid.UUID, at time.Time) *Pending {
 	}
 	p := &Pending{AccountID: accountID, OrderID: orderID, CloseID: uuid.NewV7(), Since: at}
 	v.pending[orderID] = p
+	if v.claimsByAccount[accountID] == nil {
+		v.claimsByAccount[accountID] = make(map[uuid.UUID]bool)
+	}
+	v.claimsByAccount[accountID][orderID] = true
 	return p
 }
 
@@ -197,7 +190,16 @@ func (v *View) PendingFor(orderID uuid.UUID) (*Pending, bool) {
 
 // Release drops a claim, so the position can be decided again with a fresh
 // close_id on a later tick.
-func (v *View) Release(orderID uuid.UUID) { delete(v.pending, orderID) }
+func (v *View) Release(orderID uuid.UUID) {
+	if p := v.pending[orderID]; p != nil {
+		set := v.claimsByAccount[p.AccountID]
+		delete(set, orderID)
+		if len(set) == 0 {
+			delete(v.claimsByAccount, p.AccountID)
+		}
+		delete(v.pending, orderID)
+	}
+}
 
 // PendingCount reports how many closes are outstanding.
 func (v *View) PendingCount() int { return len(v.pending) }
@@ -210,73 +212,114 @@ func (v *View) PendingCount() int { return len(v.pending) }
 // open, because the database has no column for what the engine is waiting on —
 // clearing them on every reconcile would re-ask for the same close forever.
 func (v *View) Replace(snap repo.Snapshot) []Drift {
-	accounts := make(map[uuid.UUID]*Account, len(snap.Accounts))
-	for _, row := range snap.Accounts {
-		accounts[row.AccountID] = &Account{
-			ID: row.AccountID, Known: true, Balance: row.Balance, Quota: row.Quota,
-			Status: row.Status, Positions: make(map[uuid.UUID]Position),
+	return v.ReplaceExcept(snap, nil)
+}
+
+// ReplaceExcept retains accounts protected by the owner from an older full read.
+func (v *View) ReplaceExcept(snap repo.Snapshot, keep map[uuid.UUID]bool) []Drift {
+	accounts, drift := accountsFromRows(snap, func(id uuid.UUID) bool { return !keep[id] })
+	for id := range keep {
+		if a := v.accounts[id]; a != nil {
+			accounts[id] = a
 		}
 	}
+	v.accounts = accounts
+	v.bySymbol = make(map[string]map[uuid.UUID]bool)
+	for _, a := range accounts {
+		v.indexAccount(a)
+	}
+	for orderID, p := range v.pending {
+		if !hasOrder(accounts[p.AccountID], orderID) {
+			v.Release(orderID)
+		}
+	}
+	return drift
+}
 
-	bySymbol := make(map[string]map[uuid.UUID]bool, len(snap.Orders))
-	open := make(map[uuid.UUID]bool, len(snap.Orders))
-	for _, row := range snap.Orders {
-		a, ok := accounts[row.AccountID]
-		if !ok {
-			// A position whose account is not in the snapshot cannot be decided:
-			// there is no Balance to add its PnL to. It is dropped rather than
-			// kept, because keeping it would hold a position nobody can price.
+// ReplaceAccounts installs an authoritative result only for ids. Absence is
+// meaningful: a missing account/position is removed even when no rows returned.
+// The work scales with the scoped rows, their old positions and their claims;
+// no complete account, symbol or pending map is traversed.
+func (v *View) ReplaceAccounts(snap repo.Snapshot, ids []uuid.UUID) []Drift {
+	if len(ids) == 0 {
+		return nil
+	}
+	want := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	next, drift := accountsFromRows(snap, func(id uuid.UUID) bool { return want[id] })
+	for id := range want {
+		if old := v.accounts[id]; old != nil {
+			for _, p := range old.Positions {
+				set := v.bySymbol[p.Symbol]
+				delete(set, id)
+				if len(set) == 0 {
+					delete(v.bySymbol, p.Symbol)
+				}
+			}
+		}
+		a := next[id]
+		for orderID := range v.claimsByAccount[id] {
+			if !hasOrder(a, orderID) {
+				v.Release(orderID)
+			}
+		}
+		if a == nil {
+			delete(v.accounts, id)
 			continue
 		}
-		a.Positions[row.OrderID] = Position{
-			OrderID: row.OrderID, Symbol: row.Symbol, Side: row.Side,
-			Amount: row.Amount, Quote: row.Quote, Margin: row.Margin,
-		}
-		open[row.OrderID] = true
-		if bySymbol[row.Symbol] == nil {
-			bySymbol[row.Symbol] = make(map[uuid.UUID]bool)
-		}
-		bySymbol[row.Symbol][row.AccountID] = true
+		v.accounts[id] = a
+		v.indexAccount(a)
 	}
+	return drift
+}
 
+func hasOrder(a *Account, id uuid.UUID) bool {
+	if a == nil {
+		return false
+	}
+	_, ok := a.Positions[id]
+	return ok
+}
+func (v *View) indexAccount(a *Account) {
+	for _, p := range a.Positions {
+		if v.bySymbol[p.Symbol] == nil {
+			v.bySymbol[p.Symbol] = make(map[uuid.UUID]bool)
+		}
+		v.bySymbol[p.Symbol][a.ID] = true
+	}
+}
+
+func accountsFromRows(snap repo.Snapshot, include func(uuid.UUID) bool) (map[uuid.UUID]*Account, []Drift) {
+	accounts := make(map[uuid.UUID]*Account, len(snap.Accounts))
+	for _, row := range snap.Accounts {
+		if include(row.AccountID) {
+			accounts[row.AccountID] = &Account{ID: row.AccountID, Known: true, Balance: row.Balance, Quota: row.Quota,
+				Status: row.Status, Positions: make(map[uuid.UUID]Position)}
+		}
+	}
+	for _, row := range snap.Orders {
+		a := accounts[row.AccountID]
+		if a == nil {
+			continue
+		}
+		a.Positions[row.OrderID] = Position{OrderID: row.OrderID, Symbol: row.Symbol, Side: row.Side,
+			Amount: row.Amount, Quote: row.Quote, Margin: row.Margin}
+	}
 	var drift []Drift
 	for _, a := range accounts {
-		used := a.UsedMargin()
-		expected := a.Balance.Sub(used)
+		expected := a.Balance.Sub(a.UsedMargin())
 		if !expected.Equal(a.Quota) {
 			drift = append(drift, Drift{Account: a.ID, Expected: expected, Actual: a.Quota})
 		}
 	}
-
-	v.accounts = accounts
-	v.bySymbol = bySymbol
-
-	for orderID := range v.pending {
-		if !open[orderID] {
-			delete(v.pending, orderID)
-		}
-	}
 	sort.Slice(drift, func(i, j int) bool { return drift[i].Account.Compare(drift[j].Account) < 0 })
-	return drift
+	return accounts, drift
 }
 
-// Applied records an fx.trades command_id. It reports whether this is the first
-// time this process has seen it, and for a repeat it keeps the newer timestamp —
-// last event per command_id wins, so a redelivery that arrives with a later stamp
-// still gets applied.
-func (v *View) Applied(commandID uuid.UUID, at int64) bool {
-	seen, ok := v.applied[commandID]
-	if ok && seen >= at {
-		return false
-	}
-	v.applied[commandID] = at
-	return true
-}
-
-// AddAccount records an account from a CREATE_ACCOUNT or UPDATE_BALANCE event,
-// supplying the absolute Balance the event carries. An account that arrived from
-// a place first is upgraded here, which is what turns an Unknown account back
-// into a decidable one.
+// AddAccount sets the known balance of an in-memory account. The risk owner
+// installs database results via ReplaceAccounts, never via a balance event.
 func (v *View) AddAccount(id uuid.UUID, balance, quota wire.Money, status string) {
 	a, ok := v.accounts[id]
 	if !ok {
@@ -291,11 +334,7 @@ func (v *View) AddAccount(id uuid.UUID, balance, quota wire.Money, status string
 	}
 }
 
-// AddPosition records a position from a PLACE_ORDER event.
-//
-// An account that has no Balance yet gets the position and stays Unknown: it is
-// watched from the moment it holds something, and decided as soon as a Balance
-// arrives — from its own account event or from the next reconcile.
+// AddPosition attaches a position without inventing a missing balance.
 func (v *View) AddPosition(accountID uuid.UUID, p Position) {
 	a, ok := v.accounts[accountID]
 	if !ok {
@@ -312,12 +351,9 @@ func (v *View) AddPosition(accountID uuid.UUID, p Position) {
 	v.bySymbol[p.Symbol][accountID] = true
 }
 
-// ClosePosition removes a position and credits or debits the balance by the
-// change the event carried.
-//
-// The change is a delta, not a post-state, and it is applied rather than
-// assigned: trading omits balance_after on a replay, so an absolute read would be
-// a value we did not read.
+// ClosePosition removes a held position and applies a supplied change to its
+// known balance. Do not feed it broker events: a delta can already be reflected
+// in an authoritative snapshot.
 func (v *View) ClosePosition(accountID, orderID uuid.UUID, change wire.Money) {
 	a, ok := v.accounts[accountID]
 	if !ok {
@@ -373,8 +409,7 @@ func (v *View) unindex(a *Account, symbol string) {
 	}
 }
 
-// ForgetAccount drops an account entirely, which is what a DELETE_ACCOUNT OK
-// event means: the positions went with it.
+// ForgetAccount removes an in-memory account and its positions.
 func (v *View) ForgetAccount(id uuid.UUID) {
 	a, ok := v.accounts[id]
 	if !ok {

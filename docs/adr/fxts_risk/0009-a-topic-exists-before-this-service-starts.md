@@ -5,6 +5,11 @@ gate and the no-create rule added by [ADR-0006](0006-pulsar-is-the-second-adapte
 it moves that rule into the shared seam and adds the one thing this service required
 that trading did not.
 
+> **2026-12-07 amendment — [trade replay fence](../../review/risk-replay-fence.md).**
+> Topic verification and durable cursors remain required. Redelivered successes
+> now trigger a primary read instead of applying close deltas to a snapshot.
+> Cursor loss still delays refreshes or causes redundant work.
+
 ## Context
 
 The rule is old and this service invented it: neither client can be told to decline a
