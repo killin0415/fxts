@@ -25,8 +25,9 @@ const maxLogicalID = 25000
 var token = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type mapping struct {
-	ids   []uuid.UUID // preserve operator CSV order for loadgen account selection
-	byKey map[string]int
+	ids    []uuid.UUID // preserve operator CSV order for loadgen account selection
+	byKey  map[string]int
+	hasKRM bool
 }
 
 type Profile struct {
@@ -151,6 +152,9 @@ func parseAccounts(src io.Reader) (mapping, error) {
 			return m, fmt.Errorf("row %d: partition must be logical_id %% 6 (%d)", row, part)
 		}
 		logical[id] = true
+		if id <= 20000 {
+			m.hasKRM = true
+		}
 		seen[part] = true
 		m.ids = append(m.ids, u)
 		m.byKey[key] = part
@@ -159,6 +163,20 @@ func parseAccounts(src io.Reader) (mapping, error) {
 		return m, fmt.Errorf("account mapping must cover all six partitions")
 	}
 	return m, nil
+}
+
+// ReadNormalAccounts reads the normal-only subset exported for a replay. A
+// routing map may also contain Risk's accounts; it is not an order allowlist.
+// Reject a mixed export instead of silently changing the input sequence.
+func ReadNormalAccounts(src io.Reader) ([]uuid.UUID, error) {
+	m, err := parseAccounts(src)
+	if err != nil {
+		return nil, err
+	}
+	if m.hasKRM {
+		return nil, fmt.Errorf("normal account list includes a KRM logical ID (1..20000)")
+	}
+	return m.ids, nil
 }
 
 // Accounts returns UUIDs for seeding in mapping order, never invented IDs.

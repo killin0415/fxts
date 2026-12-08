@@ -1,0 +1,24 @@
+{
+  "format": "b04-plan-v1",
+  "scope": "fixture",
+  "experiment": "A1",
+  "rng_seed": 42,
+  "seed_version": "b03-six-smoke-accounts",
+  "accounts": {
+    "path": "../../../../../fxts_common/experiment/fixtures/smoke-accounts.csv",
+    "sha256": "37e85d4814816b0b44f2def4ee2f10686906350696f2e20824ef9d6a9da1209c"
+  },
+  "pairs": [
+    "EURUSD",
+    "GBPUSD"
+  ],
+  "replay_version": "synthetic-clock-sample-v1",
+  "replay": {
+    "path": "clock-sample.csv",
+    "sha256": "878e98efef4e270a14233e164ead850bed3318786de6f750aa6f6161a3ccbb17"
+  },
+  "db_only_orders_per_second": 1000,
+  "a1_percent": 20,
+  "warmup_seconds": 30,
+  "drain_seconds": 4
+}

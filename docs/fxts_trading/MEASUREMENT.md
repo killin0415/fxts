@@ -7,6 +7,9 @@ doing as much as it measures the service. That is why the SLO — p99 ≤ 50ms a
 commands per second — is a load-platform number, and what a laptop proves instead is the
 **ledger**.
 
+For deterministic A1/A2 **input only**, see [the B04 replay planner](REPLAY_PLAN.md).
+The smoke timings below stop at a trade observer, not at an agreed Notification endpoint.
+
 ## Running one
 
 ```bash

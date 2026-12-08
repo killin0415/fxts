@@ -21,6 +21,9 @@
 // rather than measuring. It seeds no accounts and publishes no commands, and it does not
 // subscribe to fx.trades: a run with nothing to time would leave a consumer group behind
 // for the stack to carry after the generator has stopped.
+//
+// The replay-plan subcommand is offline: it emits deterministic A1/A2 inputs
+// without opening a producer, subscribing to trades or changing the database.
 package main
 
 import (
@@ -51,6 +54,15 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "replay-plan" {
+		if err := runReplayPlan(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			if err == flag.ErrHelp {
+				return
+			}
+			fail(err)
+		}
+		return
+	}
 	var (
 		checkProfile = flag.Bool("check-profile", false, "validate the opt-in application profile and account count without connecting")
 		rate         = flag.Int("rate", 2000, "commands per second")
@@ -65,7 +77,16 @@ func main() {
 		// the measured run, so a feed needs none of them and none of them is refused.
 		quotesOnly = flag.Bool("quotes-only", false, "publish prices only: no accounts seeded, no commands sent, no fx.trades subscription")
 	)
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: loadgen [smoke flags] | loadgen replay-plan -manifest FILE [-limit N] [-intents]")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
+	// Go's flag parser stops at the first positional. In particular, never
+	// treat a misplaced/misspelled replay subcommand as a default smoke run.
+	if flag.NArg() != 0 {
+		fail(fmt.Errorf("unexpected argument %q; use loadgen replay-plan -h for an offline plan", flag.Arg(0)))
+	}
 	if *workers < 1 {
 		// One worker is the smallest design that still keeps per-account order.
 		*workers = 1
