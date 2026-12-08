@@ -515,6 +515,10 @@ func NewProducer(brokers []string, verified *broker.Topics) (*Producer, error) {
 	if verified == nil {
 		return nil, errors.New("kafka: producer needs the topics Gate verified")
 	}
+	var partitioner kgo.Partitioner = keyHashPartitioner{}
+	if verified.Experiment() != nil {
+		partitioner = kgo.ManualPartitioner()
+	}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		// Written down rather than inherited: this is the family's ack policy, and
@@ -530,7 +534,7 @@ func NewProducer(brokers []string, verified *broker.Topics) (*Producer, error) {
 			}
 			return d
 		}),
-		kgo.RecordPartitioner(keyHashPartitioner{}),
+		kgo.RecordPartitioner(partitioner),
 	)
 	if err != nil {
 		return nil, err
@@ -546,18 +550,33 @@ func NewProducer(brokers []string, verified *broker.Topics) (*Producer, error) {
 // broker is contacted — sending part of a stopped-out account's closes to a topic
 // nobody created would be worse than sending none of them.
 func (p *Producer) Produce(ctx context.Context, msgs []broker.Message) error {
+	recs, err := p.records(msgs)
+	if err != nil {
+		return err
+	}
+	return p.client.ProduceSync(ctx, recs...).FirstErr()
+}
+
+func (p *Producer) records(msgs []broker.Message) ([]*kgo.Record, error) {
 	recs := make([]*kgo.Record, 0, len(msgs))
 	for _, m := range msgs {
 		if !p.verified.Has(m.Topic) {
-			return fmt.Errorf("kafka: produce %s: %w", m.Topic, broker.ErrTopicNotVerified)
+			return nil, fmt.Errorf("kafka: produce %s: %w", m.Topic, broker.ErrTopicNotVerified)
 		}
 		r := &kgo.Record{Topic: m.Topic, Key: []byte(m.Key), Value: m.Value}
+		if profile := p.verified.Experiment(); profile != nil {
+			part, err := profile.Partition(m.Topic, m.Key)
+			if err != nil {
+				return nil, err
+			}
+			r.Partition = int32(part)
+		}
 		for k, v := range m.Headers {
 			r.Headers = append(r.Headers, kgo.RecordHeader{Key: k, Value: []byte(v)})
 		}
 		recs = append(recs, r)
 	}
-	return p.client.ProduceSync(ctx, recs...).FirstErr()
+	return recs, nil
 }
 
 func (p *Producer) Close() error {

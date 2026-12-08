@@ -13,6 +13,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/experiment"
 )
 
 // Gate checks that the broker is reachable and that every topic the service
@@ -31,6 +32,11 @@ import (
 // spread; a partition count that changed would make this gate fail on a correct
 // cluster.
 func Gate(ctx context.Context, brokers []string, topics []string) (*broker.Topics, error) {
+	return GateProfile(ctx, brokers, topics, nil)
+}
+
+// GateProfile also checks the complete partition layout when B03 is active.
+func GateProfile(ctx context.Context, brokers []string, topics []string, p *experiment.Profile) (*broker.Topics, error) {
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.RequestTimeoutOverhead(10*time.Second),
@@ -45,6 +51,7 @@ func Gate(ctx context.Context, brokers []string, topics []string) (*broker.Topic
 	}
 
 	req := kmsg.NewMetadataRequest()
+	req.AllowAutoTopicCreation = false
 	for _, t := range topics {
 		tt := kmsg.NewMetadataRequestTopic()
 		name := t
@@ -60,12 +67,31 @@ func Gate(ctx context.Context, brokers []string, topics []string) (*broker.Topic
 		return nil, errors.New("kafka: unexpected metadata response")
 	}
 
+	return verifiedMetadata(mr, topics, p)
+}
+func verifiedMetadata(mr *kmsg.MetadataResponse, topics []string, p *experiment.Profile) (*broker.Topics, error) {
 	byName := make(map[string]int16, len(mr.Topics))
 	for _, t := range mr.Topics {
 		if t.Topic == nil {
 			continue
 		}
 		byName[*t.Topic] = t.ErrorCode
+		if p != nil && t.ErrorCode == 0 {
+			want, err := p.Count(*t.Topic)
+			if err != nil {
+				return nil, err
+			}
+			if len(t.Partitions) != want {
+				return nil, fmt.Errorf("kafka: %s has %d partitions, want %d", *t.Topic, len(t.Partitions), want)
+			}
+			seen := make([]bool, want)
+			for _, part := range t.Partitions {
+				if part.ErrorCode != 0 || part.Partition < 0 || int(part.Partition) >= want || seen[part.Partition] {
+					return nil, fmt.Errorf("kafka: invalid partition metadata on %s", *t.Topic)
+				}
+				seen[part.Partition] = true
+			}
+		}
 	}
 
 	var missing []string
@@ -82,7 +108,7 @@ func Gate(ctx context.Context, brokers []string, topics []string) (*broker.Topic
 		sort.Strings(missing)
 		return nil, fmt.Errorf("kafka: topics do not exist: %s — they are created by a one-shot or an operator before the service starts, and nothing here creates them (docs/adr/fxts_common/0003)", strings.Join(missing, ", "))
 	}
-	return broker.NewTopics(topics...), nil
+	return broker.NewProfileTopics(p, topics...), nil
 }
 
 // codeName renders a Kafka protocol error code as its name. kerr holds the whole

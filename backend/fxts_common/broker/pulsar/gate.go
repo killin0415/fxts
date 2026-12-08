@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kurotail/fxts/backend/fxts_common/broker"
+	"github.com/kurotail/fxts/backend/fxts_common/experiment"
 )
 
 // Gate checks that the broker's admin API answers and that every topic this
@@ -28,7 +29,13 @@ import (
 // are not checked against anything: whoever operates the cluster creates the
 // topics, and the contract says what they carry rather than how they are spread.
 func Gate(ctx context.Context, adminURL string, topics []string) (*broker.Topics, error) {
+	return GateProfile(ctx, adminURL, topics, nil)
+}
+
+// GateProfile verifies pre-created partitions without a lookup, subscribe or send.
+func GateProfile(ctx context.Context, adminURL string, topics []string, p *experiment.Profile) (*broker.Topics, error) {
 	a := newAdmin(adminURL)
+	a.readOnlyMetadata = p != nil
 	if err := a.healthy(ctx); err != nil {
 		return nil, err
 	}
@@ -46,12 +53,32 @@ func Gate(ctx context.Context, adminURL string, topics []string) (*broker.Topics
 		if err != nil {
 			return nil, err
 		}
-		ok, err := a.exists(ctx, name)
+		meta, found, err := a.metadata(ctx, name)
+		ok := found && !meta.Deleted
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
 			missing = append(missing, name.String())
+		}
+		if ok && p != nil {
+			want, err := p.Count(name.String())
+			if err != nil {
+				return nil, err
+			}
+			if meta.Partitions != want {
+				return nil, fmt.Errorf("pulsar: %s has %d partitions, want %d", name, meta.Partitions, want)
+			}
+			for i := 0; i < want; i++ {
+				physical := name.partition(i)
+				_, found, err := a.stats(ctx, physical)
+				if err != nil {
+					return nil, err
+				}
+				if !found {
+					missing = append(missing, physical.String())
+				}
+			}
 		}
 		verified = append(verified, name.String())
 	}
@@ -65,5 +92,5 @@ func Gate(ctx context.Context, adminURL string, topics []string) (*broker.Topics
 			"and the service will not let a client conjure empty ones nobody publishes to (docs/adr/fxts_common/0003)",
 			strings.Join(missing, ", "))
 	}
-	return broker.NewTopics(verified...), nil
+	return broker.NewProfileTopics(p, verified...), nil
 }

@@ -93,9 +93,9 @@ func (c *consumers) lag() map[string]int64 {
 func brokerGate(ctx context.Context, topics []string) (*broker.Topics, error) {
 	switch {
 	case config.Platform.IsKafka():
-		return kafka.Gate(ctx, config.Platform.KafkaBrokers, topics)
+		return kafka.GateProfile(ctx, config.Platform.KafkaBrokers, topics, config.Platform.Experiment)
 	case config.Platform.IsPulsar():
-		return pulsar.Gate(ctx, config.Platform.PulsarAdminURL, topics)
+		return pulsar.GateProfile(ctx, config.Platform.PulsarAdminURL, topics, config.Platform.Experiment)
 	}
 	return nil, fmt.Errorf("riskd: unsupported MQ_KIND %q", config.Platform.BrokerKind)
 }

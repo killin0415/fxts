@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/kurotail/fxts/backend/fxts_common v0.1.1
+	github.com/kurotail/fxts/backend/fxts_common v0.1.3
 	github.com/prometheus/client_golang v1.25.0
 	github.com/shopspring/decimal v1.6.0
 	github.com/stretchr/testify v1.12.1
@@ -70,3 +70,6 @@ require (
 	sigs.k8s.io/structured-merge-diff/v4 v4.4.2 // indirect
 	sigs.k8s.io/yaml v1.4.0 // indirect
 )
+
+// Temporary until a released common module includes the opt-in B03 API.
+replace github.com/kurotail/fxts/backend/fxts_common => ../fxts_common

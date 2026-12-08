@@ -188,7 +188,19 @@ func consumerOptions(o ConsumerOptions) pulsar.ConsumerOptions {
 		SubscriptionInitialPosition: pulsar.SubscriptionPositionLatest,
 		AckWithResponse:             true,
 	}
-	if o.KeyShared {
+	keyShared := o.KeyShared
+	if p := o.Verified.Experiment(); p != nil {
+		n, _ := p.Count(o.Topic) // GateProfile already checked the topic
+		keyShared = false
+		if n == 1 {
+			opts.Type = pulsar.Exclusive
+		} else if p.OrderMode == "Key_Shared" {
+			keyShared = true
+		} else {
+			opts.Type = pulsar.Failover
+		}
+	}
+	if keyShared {
 		opts.Type = pulsar.KeyShared
 		// Auto-split keeps one key's messages in publish order on one consumer.
 		// Ordering is still best-effort across a rebalance, which is why trading's
@@ -237,10 +249,12 @@ func NewConsumer(o ConsumerOptions) (*Consumer, error) {
 		return nil, fmt.Errorf("pulsar: subscribe %s as %s: %w", name, o.Subscription, err)
 	}
 
+	a := newAdmin(o.AdminURL)
+	a.readOnlyMetadata = o.Verified.Experiment() != nil
 	return &Consumer{
 		client:         client,
 		consumer:       consumer,
-		admin:          newAdmin(o.AdminURL),
+		admin:          a,
 		topic:          o.Topic,
 		name:           name,
 		subscription:   o.Subscription,
@@ -470,7 +484,9 @@ func producerOptions(topic string) pulsar.ProducerOptions {
 // topic and creating one. A producer the client gave up on is not returned here:
 // Produce drops those with forget, and only those, so the next send of that topic
 // reaches a fresh producer.
-func (p *Producer) producerFor(topic string) (producerHandle, error) {
+//
+// target may be a physical partition, but only the mapped path below derives it.
+func (p *Producer) producerFor(topic, target string) (producerHandle, error) {
 	if topic == "" {
 		return nil, errors.New("pulsar: message carries no topic")
 	}
@@ -482,14 +498,18 @@ func (p *Producer) producerFor(topic string) (producerHandle, error) {
 	if p.create == nil {
 		return nil, errors.New("pulsar: producer closed")
 	}
-	if pr, ok := p.byTopic[topic]; ok {
+	if pr, ok := p.byTopic[target]; ok {
 		return pr, nil
 	}
-	pr, err := p.create(producerOptions(topic))
+	opts := producerOptions(target)
+	if profile := p.verified.Experiment(); profile != nil && profile.OrderMode == "Key_Shared" {
+		opts.BatcherBuilderType = pulsar.KeyBasedBatchBuilder
+	}
+	pr, err := p.create(opts)
 	if err != nil {
 		return nil, fmt.Errorf("pulsar: producer for %s: %w", topic, err)
 	}
-	p.byTopic[topic] = pr
+	p.byTopic[target] = pr
 	return pr, nil
 }
 
@@ -523,7 +543,12 @@ func producerGone(err error) bool {
 // The caller leaves the batch unacknowledged on a failure, so the same decision is
 // re-made from the same records. There is no retry in here.
 func (p *Producer) Produce(ctx context.Context, msgs []broker.Message) error {
-	for _, m := range msgs {
+	var targets []string
+	profile := p.verified.Experiment()
+	if profile != nil {
+		targets = make([]string, len(msgs))
+	}
+	for i, m := range msgs {
 		if m.Topic == "" {
 			// A wiring mistake, not a topic nobody created: it says the caller
 			// built a message without saying where it goes.
@@ -532,10 +557,25 @@ func (p *Producer) Produce(ctx context.Context, msgs []broker.Message) error {
 		if !p.verified.Has(m.Topic) {
 			return fmt.Errorf("pulsar: produce %s: %w", m.Topic, broker.ErrTopicNotVerified)
 		}
+		if profile != nil {
+			part, err := profile.Partition(m.Topic, m.Key)
+			if err != nil {
+				return err
+			}
+			name, err := ParseTopic(m.Topic)
+			if err != nil {
+				return err
+			}
+			targets[i] = name.partition(part).String()
+		}
 	}
 	var firstErr error
-	for _, m := range msgs {
-		pr, err := p.producerFor(m.Topic)
+	for i, m := range msgs {
+		target := m.Topic
+		if profile != nil {
+			target = targets[i]
+		}
+		pr, err := p.producerFor(m.Topic, target)
 		if err == nil {
 			_, err = pr.Send(ctx, &pulsar.ProducerMessage{
 				Key:        m.Key,
@@ -543,7 +583,7 @@ func (p *Producer) Produce(ctx context.Context, msgs []broker.Message) error {
 				Properties: m.Headers,
 			})
 			if err != nil && producerGone(err) {
-				p.forget(m.Topic)
+				p.forget(target)
 			}
 		}
 		if err != nil && firstErr == nil {

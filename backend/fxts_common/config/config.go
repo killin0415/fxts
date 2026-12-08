@@ -7,10 +7,8 @@
 // three services would otherwise copy from each other, including the rules about
 // which of these values have no fallback.
 //
-// Nothing here reads a file: the environment is the whole configuration, so a
-// service builds and starts from a fresh clone with nothing but its image (see the
-// env package for how values are read, and why a present-but-wrong value is always
-// an error).
+// Ordinary services need only their image and environment. An explicitly selected
+// experiment additionally requires the account mapping file named by the operator.
 package config
 
 import (
@@ -19,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/kurotail/fxts/backend/fxts_common/env"
+	"github.com/kurotail/fxts/backend/fxts_common/experiment"
 )
 
 // BrokerKafka and BrokerPulsar are the two MQ_KIND values this family accepts.
@@ -32,6 +31,7 @@ const (
 
 // Platform is the shared half of a service's configuration.
 type Platform struct {
+	Experiment *experiment.Profile
 	// Service is the name this process publishes under: it prefixes every metric
 	// name and appears in its logs. It is passed in by main rather than read from
 	// the environment, because a service that could rename itself would stop
@@ -118,6 +118,11 @@ func LoadPlatform(service string, opts ...PlatformOption) (Platform, error) {
 		return p, fmt.Errorf("config: MQ_KIND must be %q or %q, got %q", BrokerKafka, BrokerPulsar, kind)
 	}
 	p.BrokerKind = kind
+	profile, err := experiment.Load(kind, p.InstanceID)
+	if err != nil {
+		return p, err
+	}
+	p.Experiment = profile
 
 	brokers, err := env.CSV("KAFKA_BROKERS")
 	if err != nil {
