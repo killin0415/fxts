@@ -24,8 +24,9 @@ import (
 // from; refusing to guess that here is the same reasoning config.go applies to
 // everything else.
 type admin struct {
-	baseURL string
-	client  *http.Client
+	baseURL          string
+	readOnlyMetadata bool
+	client           *http.Client
 }
 
 // adminTimeout bounds one admin request. Lag polling runs on its own goroutine,
@@ -103,7 +104,11 @@ func (a *admin) metadata(ctx context.Context, topic TopicName) (topicMetadata, b
 	ctx, cancel := context.WithTimeout(ctx, adminTimeout)
 	defer cancel()
 
-	reply, err := a.get(ctx, topic.AdminPath()+"/partitions")
+	path := topic.AdminPath() + "/partitions"
+	if a.readOnlyMetadata {
+		path += "?checkAllowAutoCreation=false"
+	}
+	reply, err := a.get(ctx, path)
 	if err != nil {
 		return topicMetadata{}, false, fmt.Errorf("pulsar: topic metadata for %s: %w", topic, err)
 	}

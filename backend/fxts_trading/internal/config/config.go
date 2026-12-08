@@ -125,6 +125,11 @@ func load(noMQ bool) error {
 	GroupOrders = env.String("GROUP_ORDERS", "fxts-trading-orders")
 	GroupAccount = env.String("GROUP_ACCOUNTS", "fxts-trading-accounts")
 	GroupQuotes = env.String("GROUP_QUOTES", "fxts-trading-quotes-"+InstanceID)
+	if profile := p.Experiment; profile != nil {
+		GroupQuotes = profile.Group("trading", "quotes", InstanceID)
+		GroupOrders = profile.Group("trading", "orders", "")
+		GroupAccount = profile.Group("trading", "accounts", "")
+	}
 
 	batchMsgs, err := env.Int("BATCH_MAX_MSGS", 100)
 	if err != nil {

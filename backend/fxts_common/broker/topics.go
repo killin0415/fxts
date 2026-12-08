@@ -1,6 +1,10 @@
 package broker
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/kurotail/fxts/backend/fxts_common/experiment"
+)
 
 // ErrTopicNotVerified says a topic the service was asked to publish to or
 // subscribe was never confirmed to exist. It names the remedy because the person
@@ -25,7 +29,8 @@ var ErrTopicNotVerified = errors.New("topic does not exist and the service does 
 // before the process starts, and a missing one is a fatal error rather than a
 // topic the service makes.
 type Topics struct {
-	names map[string]struct{}
+	names   map[string]struct{}
+	profile *experiment.Profile
 }
 
 // NewTopics is the set for names. A running process gets one back from Gate;
@@ -36,6 +41,19 @@ func NewTopics(names ...string) *Topics {
 		set[name] = struct{}{}
 	}
 	return &Topics{names: set}
+}
+
+// NewProfileTopics binds the routing contract to the names approved by a gate.
+func NewProfileTopics(p *experiment.Profile, names ...string) *Topics {
+	t := NewTopics(names...)
+	t.profile = p
+	return t
+}
+func (t *Topics) Experiment() *experiment.Profile {
+	if t == nil {
+		return nil
+	}
+	return t.profile
 }
 
 // Has reports whether name is in the set. A nil receiver knows nothing, which is

@@ -65,6 +65,9 @@ func run() error {
 	if err := config.Load(); err != nil {
 		return err
 	}
+	if config.Platform.Experiment != nil {
+		return fmt.Errorf("accountctl mints a new UUID; use loadgen to seed accounts from FXTS_ACCOUNT_MAP before trading")
+	}
 	if err := config.RequireMQ(); err != nil {
 		return err
 	}
