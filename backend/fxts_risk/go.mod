@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/kurotail/fxts/backend/fxts_common v0.1.2
+	github.com/kurotail/fxts/backend/fxts_common v0.1.3
 	github.com/prometheus/client_golang v1.25.0
 	github.com/shopspring/decimal v1.6.0
 	github.com/stretchr/testify v1.12.1
