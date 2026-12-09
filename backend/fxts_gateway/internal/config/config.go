@@ -248,6 +248,10 @@ func Load() error {
 	TopicQuotes = env.String("TOPIC_QUOTES", wire.TopicQuotes)
 	GroupTrades = strings.TrimSpace(env.String("GROUP_TRADES", "fxts-gateway-trades-"+InstanceID))
 	GroupQuotes = strings.TrimSpace(env.String("GROUP_QUOTES", "fxts-gateway-quotes-"+InstanceID))
+	if profile := p.Experiment; profile != nil {
+		GroupQuotes = profile.Group("gateway", "quotes", InstanceID)
+		GroupTrades = profile.Group("gateway", "trades", InstanceID)
+	}
 	WSMaxConnections = maxStreams
 	WSTradesMaxPerUser = tradesPerUser
 	WSSendQueueMax = sendQueue

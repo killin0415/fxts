@@ -69,3 +69,6 @@ require (
 	sigs.k8s.io/structured-merge-diff/v4 v4.4.2 // indirect
 	sigs.k8s.io/yaml v1.4.0 // indirect
 )
+
+// Temporary until a released common module includes the opt-in B03 API.
+replace github.com/kurotail/fxts/backend/fxts_common => ../fxts_common

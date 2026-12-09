@@ -52,14 +52,15 @@ import (
 
 func main() {
 	var (
-		rate      = flag.Int("rate", 2000, "commands per second")
-		duration  = flag.Duration("duration", 30*time.Second, "how long to generate; 0 with -quotes-only runs the price feed until it is interrupted")
-		accounts  = flag.Int("accounts", 1000, "accounts to create and trade across")
-		symbols   = flag.Int("symbols", 8, "symbols to quote and trade")
-		closeRate = flag.Float64("close-ratio", 0.5, "fraction of commands that close an order")
-		warmup    = flag.Duration("warmup", 2*time.Second, "pause after seeding, before measuring")
-		workers   = flag.Int("workers", 4, "publish workers; the requested rate is only achievable if publishing does not block the clock")
-		balance   = flag.String("balance", "1000000", "balance every seeded account starts with; small enough to run out turns the run into a measurement of refusals")
+		checkProfile = flag.Bool("check-profile", false, "validate the opt-in application profile and account count without connecting")
+		rate         = flag.Int("rate", 2000, "commands per second")
+		duration     = flag.Duration("duration", 30*time.Second, "how long to generate; 0 with -quotes-only runs the price feed until it is interrupted")
+		accounts     = flag.Int("accounts", 1000, "accounts to create and trade across")
+		symbols      = flag.Int("symbols", 8, "symbols to quote and trade")
+		closeRate    = flag.Float64("close-ratio", 0.5, "fraction of commands that close an order")
+		warmup       = flag.Duration("warmup", 2*time.Second, "pause after seeding, before measuring")
+		workers      = flag.Int("workers", 4, "publish workers; the requested rate is only achievable if publishing does not block the clock")
+		balance      = flag.String("balance", "1000000", "balance every seeded account starts with; small enough to run out turns the run into a measurement of refusals")
 		// Ignored alongside it: -rate, -accounts, -balance and -close-ratio belong to
 		// the measured run, so a feed needs none of them and none of them is refused.
 		quotesOnly = flag.Bool("quotes-only", false, "publish prices only: no accounts seeded, no commands sent, no fx.trades subscription")
@@ -85,6 +86,21 @@ func main() {
 	cfg, err := loadEnv()
 	if err != nil {
 		fail(err)
+	}
+
+	if profile := cfg.platform.Experiment; profile != nil {
+		if !*quotesOnly {
+			cfg.seedIDs, err = profile.Accounts(*accounts)
+			if err != nil {
+				fail(err)
+			}
+		}
+		if *checkProfile {
+			fmt.Printf("b03-checked profile=%s run=%s broker=%s mode=%s accounts=%d\n", profile.Name, profile.RunID, cfg.platform.BrokerKind, profile.OrderMode, len(cfg.seedIDs))
+			return
+		}
+	} else if *checkProfile {
+		fail(fmt.Errorf("-check-profile requires FXTS_EXPERIMENT_PROFILE"))
 	}
 
 	if *quotesOnly {
@@ -174,6 +190,7 @@ func main() {
 }
 
 type envConfig struct {
+	seedIDs  []uuid.UUID
 	platform config.Platform
 	orders   string
 	accounts string
@@ -224,10 +241,13 @@ func gatedTopics(c envConfig, readsAnswers bool) []string {
 // consumer group the stack carries after the feed stops.
 func connect(ctx context.Context, c envConfig, readsAnswers bool) (broker.Producer, broker.Consumer, error) {
 	group := fmt.Sprintf("fxts-loadgen-%d", rand.Int63())
+	if p := c.platform.Experiment; p != nil {
+		group = p.Group("loadgen", "trades", c.platform.InstanceID)
+	}
 	topics := gatedTopics(c, readsAnswers)
 	switch {
 	case c.platform.IsKafka():
-		verified, err := kafka.Gate(ctx, c.platform.KafkaBrokers, topics)
+		verified, err := kafka.GateProfile(ctx, c.platform.KafkaBrokers, topics, c.platform.Experiment)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -254,7 +274,7 @@ func connect(ctx context.Context, c envConfig, readsAnswers bool) (broker.Produc
 		}
 		return p, tc, nil
 	case c.platform.IsPulsar():
-		verified, err := pulsar.Gate(ctx, c.platform.PulsarAdminURL, topics)
+		verified, err := pulsar.GateProfile(ctx, c.platform.PulsarAdminURL, topics, c.platform.Experiment)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -446,7 +466,12 @@ func newGenerator(p broker.Producer, res *results, c envConfig, accounts, symbol
 	syms := symbolNames(symbols)
 	accs := make([]account, accounts)
 	for i := range accs {
-		accs[i] = account{userID: uuid.NewV7(), id: uuid.NewV7()}
+		accs[i].userID = uuid.NewV7()
+		if c.platform.Experiment != nil {
+			accs[i].id = c.seedIDs[i]
+		} else {
+			accs[i].id = uuid.NewV7()
+		}
 	}
 	return &generator{
 		producer: p, res: res, cfg: c, symbols: syms, accounts: accs, closeRate: closeRate,
@@ -633,7 +658,16 @@ func (g *generator) send(acc account, cmd wire.Command) error {
 	}
 	// Sharded by account, so this command leaves after every command this
 	// generator issued earlier for the same account.
-	shard := int(shardOf(acc.id) % uint64(len(g.queues)))
+	var shard int
+	if p := g.cfg.platform.Experiment; p != nil {
+		part, err := p.Partition(c.msg.Topic, c.msg.Key)
+		if err != nil {
+			return err
+		}
+		shard = part % len(g.queues)
+	} else {
+		shard = int(shardOf(acc.id) % uint64(len(g.queues)))
+	}
 	select {
 	case g.queues[shard] <- c:
 	default:

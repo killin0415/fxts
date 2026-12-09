@@ -122,6 +122,10 @@ func Load() error {
 	TopicTrades = env.String("TOPIC_TRADES", wire.TopicTrades)
 	GroupTrades = env.String("GROUP_TRADES", "fxts-risk-trades")
 	GroupQuotes = env.String("GROUP_QUOTES", "fxts-risk-quotes-"+InstanceID)
+	if profile := p.Experiment; profile != nil {
+		GroupQuotes = profile.Group("risk", "quotes", InstanceID)
+		GroupTrades = profile.Group("risk", "trades", "")
+	}
 
 	// A typo here is fatal rather than defaulted: STOPOUT_LEVEL=10 would stop out
 	// the whole book on the first tick, and a level that decides a liquidation is
